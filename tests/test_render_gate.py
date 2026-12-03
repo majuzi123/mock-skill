@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from conftest import audit, load_json, plan, run
+
+
+def test_plan_and_audit_pass(run_root: Path) -> None:
+    p = plan(run_root)
+    assert p.returncode == 0, p.stdout
+    a = audit(run_root)
+    assert a.returncode == 0, a.stdout
+    result = load_json(run_root / "preview/run/AUDIT.json")
+    assert result["ok"] is True
+    assert all(c["ok"] for c in result["checks"])
+
+
+def test_audit_is_deterministic(run_root: Path) -> None:
+    assert audit(run_root).returncode == 0
+    first = load_json(run_root / "preview/run/AUDIT.json")["bodySha256"]
+    assert audit(run_root).returncode == 0
+    second = load_json(run_root / "preview/run/AUDIT.json")["bodySha256"]
+    assert first == second
+    assert len(first) == 64
+
+
+def test_audit_rescan_passes(run_root: Path) -> None:
+    proc = audit(run_root, "--final", "--rescan")
+    assert proc.returncode == 0, proc.stdout
+
+
+def test_readiness_without_browser(run_root: Path, skill_root: Path) -> None:
+    proc = run([sys.executable, str(skill_root / "scripts/check_readiness.py"),
+                "--root", str(run_root), "--skip-browser"], run_root)
+    assert proc.returncode == 0, proc.stdout
+    env = load_json(run_root / "preview/run/01-env.json")
+    assert env["playwrightOk"] is True
+    assert any(c["id"].startswith("file:") for c in env["checks"])
+
+
+def test_toolchain_layout_matches_consumers(run_root: Path) -> None:
+    assert (run_root / "preview/tmp/shot.js").is_file()
+    assert (run_root / "preview/tmp/tools/gate.js").is_file()
+    assert (run_root / "preview/tmp/tools/_lib.js").is_file()
+    assert (run_root / "preview/tmp/tools/render.js").is_file()
