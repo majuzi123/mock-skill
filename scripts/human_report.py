@@ -33,23 +33,23 @@ def main() -> int:
     style = maybe(root, "preview/run/style-deps.json") or {}
     findings = (maybe(root, "preview/run/ai-findings.json") or {}).get("findings", [])
 
-    lines = ["# H5 interaction review report", ""]
-    lines.append(f"- pages: {len(scope.get('pages') or [])}")
-    lines.append(f"- device: {scope.get('device', '')}")
-    lines.append(f"- audit: ok={audit.get('ok')} bodySha256={audit.get('bodySha256', '')}")
+    lines = ["# H5 交互走查报告", ""]
+    lines.append(f"- 页面数：{len(scope.get('pages') or [])}")
+    lines.append(f"- 设备：{scope.get('device', '')}")
+    lines.append(f"- 审计：ok={audit.get('ok')} bodySha256={audit.get('bodySha256', '')}")
     tc = coverage.get("transitionCoverage") or {}
     sc = coverage.get("stepCoverage") or {}
-    lines.append(f"- transition coverage: {tc.get('reviewed', 0)}/{tc.get('total', 0)}")
-    lines.append(f"- step coverage: {sc.get('reviewed', 0)}/{sc.get('total', 0)}")
-    lines.append(f"- component layout audit: ok={component.get('ok')}")
-    lines.append(f"- interaction logic audit: ok={interaction.get('ok')}")
-    lines.append(f"- style deps: missingCss={style.get('missingCss', [])}")
-    lines.append(f"- reproduction gate: ok={reproduction.get('ok')} blocked={reproduction.get('blocked')}")
+    lines.append(f"- 转换审查覆盖：{tc.get('reviewed', 0)}/{tc.get('total', 0)}")
+    lines.append(f"- 页面步骤覆盖：{sc.get('reviewed', 0)}/{sc.get('total', 0)}")
+    lines.append(f"- 组件布局审计：ok={component.get('ok')}")
+    lines.append(f"- 交互逻辑审计：ok={interaction.get('ok')}")
+    lines.append(f"- 样式依赖：missingCss={style.get('missingCss', [])}")
+    lines.append(f"- 现场复现门禁：ok={reproduction.get('ok')} blocked={reproduction.get('blocked')}")
     lines.append("")
 
-    lines.append("## Findings")
+    lines.append("## 发现")
     if not findings:
-        lines.append("- none")
+        lines.append("- 无")
     for finding in sorted(findings, key=lambda f: f.get("id") or ""):
         live = (finding.get("liveCheck") or {}).get("status", finding.get("liveStatus") or "missing")
         lines.append(f"- {finding.get('id')} [{finding.get('severity')}/{finding.get('confidence')}] "
@@ -60,12 +60,12 @@ def main() -> int:
     for name, report in (("component", component), ("interaction", interaction), ("reproduction", reproduction)):
         for issue in report.get("issues") or []:
             issues.append(f"- {name}: {issue}")
-    lines.append("## Open gate issues")
-    lines.extend(issues or ["- none"])
+    lines.append("## 未解决的门禁问题")
+    lines.extend(issues or ["- 无"])
     lines.append("")
 
     write_text(root / args.out, "\n".join(lines))
-    print(f"report written to {root / args.out}")
+    print(f"报告已写入 {root / args.out}")
     return 0
 
 

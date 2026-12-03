@@ -104,13 +104,13 @@ def main() -> int:
         "skipped": sorted(skipped, key=lambda s: s["findingId"] or ""),
     }
     write_json(run / "live-review-queue.json", report)
-    lines = ["# Live reproduction queue", "",
-             f"- environment: {environment} {environment_name}".rstrip(),
-             f"- build: {build or '(unset)'}",
-             f"- pending: {len(items)}",
-             f"- skipped: {len(skipped)}", ""]
+    lines = ["# 现场复现队列", "",
+             f"- 环境：{environment} {environment_name}".rstrip(),
+             f"- 构建：{build or '（未设置）'}",
+             f"- 待复现：{len(items)}",
+             f"- 已跳过：{len(skipped)}", ""]
     for item in items:
-        tag = "BLOCKED" if item["state"].startswith("blocked") else item["state"]
+        tag = "已阻塞" if item["state"].startswith("blocked") else item["state"]
         lines.append(f"- [{tag}] {item['findingId']} {item['title']} (writeRequired={item['writeRequired']})")
     write_text(run / "live-review-queue.md", "\n".join(lines) + "\n")
     print(f"live-queue pending={len(items)} skipped={len(skipped)}")

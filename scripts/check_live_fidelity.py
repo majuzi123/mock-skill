@@ -98,10 +98,10 @@ def main() -> int:
         "warnings": warnings,
     }
     write_json(root / "preview/run/fidelity-report.json", report)
-    lines = ["# Fidelity report", "", f"- ok: {report['ok']}", f"- pages: {total}",
-             f"- synthetic: {synthetic} ({ratio:.2%})", "", "## Errors", ""]
-    lines += [f"- {e['page']}: {e['error']}" for e in errors] or ["- none"]
-    lines += ["", "## Warnings", ""] + ([f"- {w['page']}: {w['warning']}" for w in warnings] or ["- none"])
+    lines = ["# 保真报告", "", f"- 结果：{report['ok']}", f"- 页面数：{total}",
+             f"- 合成数据页：{synthetic}（{ratio:.2%}）", "", "## 错误", ""]
+    lines += [f"- {e['page']}: {e['error']}" for e in errors] or ["- 无"]
+    lines += ["", "## 警告", ""] + ([f"- {w['page']}: {w['warning']}" for w in warnings] or ["- 无"])
     write_text(root / "preview/run/fidelity.md", "\n".join(lines) + "\n")
     print(f"ok={report['ok']} pages={total} synthetic={synthetic} errors={len(errors)} warnings={len(warnings)}")
     return 0 if report["ok"] else 1

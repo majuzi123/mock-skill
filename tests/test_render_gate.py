@@ -78,3 +78,17 @@ def test_render_scene_tool_is_copied(run_root: Path) -> None:
     assert tool.is_file()
     proc = run(["node", "--check", str(tool)], run_root)
     assert proc.returncode == 0, proc.stdout
+
+
+def test_human_facing_reports_are_chinese(run_root: Path, skill_root: Path) -> None:
+    packet = (run_root / "preview/run/ai-review-packet.md").read_text(encoding="utf-8")
+    review = (run_root / "preview/run/interaction-path-review.html").read_text(encoding="utf-8")
+    assert "# AI 审查包" in packet
+    assert "<title>交互路径审查</title>" in review
+
+    proc = run([sys.executable, str(skill_root / "scripts/human_report.py"),
+                "--root", str(run_root)], run_root)
+    assert proc.returncode == 0, proc.stdout
+    report = (run_root / "preview/run/human-report.md").read_text(encoding="utf-8")
+    assert "# H5 交互走查报告" in report
+    assert "## 发现" in report

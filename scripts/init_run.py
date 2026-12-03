@@ -87,6 +87,9 @@ def main() -> int:
         viewports["pc"] = DEFAULT_VIEWPORT["pc"]
     if args.device == "mobile" and "mobile" not in viewports:
         viewports["mobile"] = {"width": 390, "height": 844, "dpr": 3}
+    if args.device == "both":
+        viewports.setdefault("pc", DEFAULT_VIEWPORT["pc"])
+        viewports.setdefault("mobile", {"width": 390, "height": 844, "dpr": 3})
 
     evidence = {}
     for raw in args.evidence_root:

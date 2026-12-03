@@ -67,18 +67,25 @@ function writeAssertion(root, pageId, sceneId, assertion) {
   L.writeJson(file, data);
 }
 
-function patchFor(scene, name, map) {
+function patchFor(scene, name, map, root) {
   const raw = (scene.cgi || {})[name];
   if (!raw) return null;
   const base = map[name] || {};
   const pathPattern = raw.path || base.path || (name.startsWith('/') ? name : null);
   if (!pathPattern) return null;
+  let body = raw.body !== undefined ? raw.body : (raw.data !== undefined ? { code: 0, data: raw.data } : raw);
+  const fixture = raw.fixture || base.fixture;
+  if (fixture) {
+    const file = path.join(root, fixture);
+    if (!fs.existsSync(file)) throw new Error(`mock 夹具不存在: ${fixture}`);
+    body = L.readJson(file);
+  }
   return {
     pattern: `**${pathPattern}`,
     method: raw.method || base.method || 'GET',
     status: raw.status || base.status || 200,
     headers: { 'content-type': 'application/json', ...(base.headers || {}), ...(raw.headers || {}) },
-    body: raw.body !== undefined ? raw.body : (raw.data !== undefined ? { code: 0, data: raw.data } : raw),
+    body,
     delayMs: raw.delayMs || 0,
   };
 }
@@ -275,7 +282,7 @@ async function main() {
   page.on('pageerror', (err) => errors.push(String(err)));
 
   for (const name of Object.keys(scene.cgi || {})) {
-    const patch = patchFor(scene, name, map);
+    const patch = patchFor(scene, name, map, root);
     if (!patch) continue;
     await page.route(patch.pattern, async (route) => {
       if (patch.delayMs) await new Promise((resolve) => setTimeout(resolve, patch.delayMs));
@@ -319,7 +326,7 @@ async function main() {
 
   let target = baseUrl;
   if (scene.entry) target += (target.includes('?') ? '&' : '?') + scene.entry;
-  await page.goto(target, { waitUntil: 'networkidle', timeout: 45000 });
+  await page.goto(target, { waitUntil: scene.waitUntil || 'networkidle', timeout: 45000 });
   await page.evaluate(() => (document.fonts ? document.fonts.ready : undefined));
   await page.waitForTimeout(Number(scene.settleMs || 400));
 

@@ -103,14 +103,14 @@ def main() -> int:
 
     cards = "".join(
         f"<section><h3>{html.escape(n['title'])}</h3><p>{html.escape(n['id'])}</p>"
-        f"<p>{len(n['screenshots'])} screenshots · {n['outgoing']} outgoing</p>"
+        f"<p>{len(n['screenshots'])} 张截图 · {n['outgoing']} 条出边</p>"
         + "".join(f"<img src='../{html.escape(s['file'])}' loading='lazy'>" for s in n["screenshots"])
         + "</section>" for n in nodes
     )
-    page = f"""<!doctype html><meta charset="utf-8"><title>Interaction path review</title>
+    page = f"""<!doctype html><meta charset="utf-8"><title>交互路径审查</title>
 <style>body{{font-family:sans-serif;margin:24px}}section{{margin-bottom:32px}}
 img{{max-width:320px;border:1px solid #ddd;margin:4px}}</style>
-<h1>Interaction path review</h1><p>{len(nodes)} pages · {len(edges)} edges · {len(actions)} actions</p>{cards}"""
+<h1>交互路径审查</h1><p>{len(nodes)} 个页面 · {len(edges)} 条边 · {len(actions)} 个动作</p>{cards}"""
     write_text(run / "interaction-path-review.html", page)
     print(f"bundle nodes={len(nodes)} edges={len(edges)} actions={len(actions)} unmatched={len(unmatched)}")
     return 0

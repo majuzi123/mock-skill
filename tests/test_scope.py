@@ -48,3 +48,15 @@ def test_update_stage_refuses_skip(run_root: Path, skill_root: Path) -> None:
 def test_validate_run_accepts_clean_ledger(run_root: Path, skill_root: Path) -> None:
     proc = run([sys.executable, str(skill_root / "scripts/validate_run.py"), "--root", str(run_root)], run_root)
     assert proc.returncode == 0, proc.stdout
+
+
+def test_init_both_device_declares_both_viewports(tmp_path: Path) -> None:
+    root = tmp_path / "frontend"
+    root.mkdir(parents=True)
+    proc = run([sys.executable, "scripts/init_run.py", "--root", str(root),
+                "--pages", "src/views/home", "--device", "both"], Path.cwd())
+    assert proc.returncode == 0, proc.stdout
+    import json
+    scope = json.loads((root / "preview/run/00-scope.json").read_text(encoding="utf-8"))
+    assert scope["viewports"]["pc"]["width"] > 0
+    assert scope["viewports"]["mobile"]["width"] == 390

@@ -57,10 +57,27 @@ async function probe(url, viewport) {
       if (nodeId) {
         const { fonts } = await client.send('CSS.getPlatformFontsForNode', { nodeId });
         const families = Array.from(new Set(fonts.map((f) => f.familyName)));
-        samples = [{ selector: 'body', fonts: families }];
+        samples = [{ selector: 'body', fonts: families, source: 'cdp-platform-fonts' }];
       }
     } catch (err) {
-      samples = [{ selector: 'body', fonts: [], error: String(err).slice(0, 200) }];
+      samples = [{ selector: 'body', fonts: [], source: 'cdp-error', error: String(err).slice(0, 200) }];
+    }
+    if (!samples.some((sample) => (sample.fonts || []).length > 0)) {
+      // 部分无头 Chromium 版本不返回 platform fonts；退回实际 computed font-family。
+      const families = await page.evaluate(() => {
+        const nodes = [document.body, ...document.querySelectorAll('h1,h2,h3,p,button,td,th,span')].slice(0, 30);
+        const out = new Set();
+        for (const node of nodes) {
+          if (!node) continue;
+          const value = getComputedStyle(node).fontFamily || '';
+          for (const part of value.split(',')) {
+            const name = part.trim().replace(/^["']|["']$/g, '');
+            if (name) out.add(name);
+          }
+        }
+        return Array.from(out);
+      });
+      if (families.length) samples = [{ selector: 'body', fonts: families, source: 'computed-font-family' }];
     }
 
     const mountInfo = await page.evaluate(() => {

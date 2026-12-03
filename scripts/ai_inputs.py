@@ -87,13 +87,13 @@ def main() -> int:
         name = str(journey.get("goalId") or f"G{index}").replace("/", "_")
         write_json(journeys_dir / f"{name}.json", journey)
     write_json(run / "coverage-report.json", coverage)
-    lines = ["# AI review packet", "",
-             f"- pages: {len(bundle['nodes'])}",
-             f"- transitions: {total}",
-             f"- evidence cards: {len(cards)}",
-             f"- goals mapped: {sum(1 for j in journeys if j['status'] == 'mapped')}/{len(journeys)}", "",
-             "Read `ai-review-packet.md`, then `transition-packets/*.json`. Every packet must",
-             "cite the images it actually opened. Submit through `review_queue.py submit`."]
+    lines = ["# AI 审查包", "",
+             f"- 页面数：{len(bundle['nodes'])}",
+             f"- 转换数：{total}",
+             f"- 证据卡：{len(cards)}",
+             f"- 已映射用户目标：{sum(1 for j in journeys if j['status'] == 'mapped')}/{len(journeys)}", "",
+             "先读本文件，再逐个读取 `transition-packets/*.json`。每个转换包都必须",
+             "引用实际打开过的图片，并通过 `review_queue.py submit` 提交。"]
     write_text(run / "ai-review-packet.md", "\n".join(lines) + "\n")
     print(f"cards={len(cards)} journeys={len(journeys)} coverage={reviewed}/{total}")
     return 0
