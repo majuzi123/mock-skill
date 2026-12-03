@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: re-apply a corrected review result through the review_queue validator."""
+"""S8：通过 review_queue 校验后重新提交修正的审查结果。"""
 
 from __future__ import annotations
 

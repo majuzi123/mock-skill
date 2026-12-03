@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S9: verify that issue evidence images exist and can actually render."""
+"""S9：校验 issue 证据图存在且真的能渲染。"""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: list, show and submit transition review results with strict validation."""
+"""S8：列出、查看并严格校验转换审查结果。"""
 
 from __future__ import annotations
 

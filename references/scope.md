@@ -1,17 +1,17 @@
-# S0 Scope
+# S0 锁范围
 
-## What to ask
+## 先问清楚什么
 
-1. Which business scenario and boundary?
-2. Frontend repo path, branch, commit.
-3. Test site URL, login method, available permissions.
-4. Run mode: `poc | review | fix | full | baseline | increment`.
-5. Target device: PC, mobile, or both.
-6. Whether real-site writes are allowed (default read-only).
-7. Where issues and evidence images are submitted.
-8. Delivery directory and developer working directory.
+1. 查哪个业务场景，范围边界是什么？
+2. 前端仓路径、分支、commit。
+3. 测试站 URL、登录方式、可用权限。
+4. 运行模式：`poc | review | fix | full | baseline | increment`。
+5. 目标设备：PC、手机，还是两端。
+6. 是否允许真实站写操作；默认只读。
+7. issue 和证据图提交到哪里。
+8. 交付目录和开发机工作目录。
 
-Discover from the workspace first; ask only what blocks the stage.
+能从工作区发现的不要追问；只有会阻塞阶段的信息才问人。
 
 ## `00-scope.json`
 
@@ -21,8 +21,8 @@ Discover from the workspace first; ask only what blocks the stage.
   "device": "pc",
   "viewports": {"pc": {"width": 1440, "height": 900, "dpr": 1}},
   "pages": ["src/views/home"],
-  "excluded": [{"page": "src/views/help", "reason": "out of this flow", "boundary": false}],
-  "ownership": {"mount": "#app", "note": "header/footer injected by server"},
+  "excluded": [{"page": "src/views/help", "reason": "不属于本流程", "boundary": false}],
+  "ownership": {"mount": "#app", "note": "页头页脚由服务端注入"},
   "evidenceRoots": {"backend": "/abs/backend"},
   "version": "latest",
   "pageKeys": {"src/views/home": "home", "src/views/help": "help"},
@@ -39,35 +39,34 @@ Discover from the workspace first; ask only what blocks the stage.
 }
 ```
 
-## Field rules
+## 字段规则
 
-- `device`: `pc | mobile | both`, decided by meta viewport, real breakpoints, UA
-  branches, mobile routes, and device-specific components. Never by the screenshot
-  machine's screen width. If undecidable, stop and ask.
-- `viewports`: positive integer width/height/dpr. Only include the sides being covered.
-- `pages` + `excluded.page` must equal the full `routes.json` page set, with no overlap.
-- `excluded` items need a non-empty `reason`; `boundary: true` only when the user
-  explicitly declares the page belongs to another flow.
-- `ownership.mount` and `ownership.note` must be non-empty.
-- `pageKeys` covers every page, no collisions.
-- `rescan` has all six commands, copied verbatim from each artifact's `scanner`.
+- `device`：`pc | mobile | both`。由 meta viewport、真实断点、UA 分支、移动路由、
+  设备专用组件决定，绝不按截图机屏幕宽度决定。判断不了就停下来问人。
+- `viewports`：宽、高、dpr 都必须是正整数，只包含本次覆盖的端。
+- `pages` + `excluded.page` 必须等于 `routes.json` 的完整页面集合，且不重叠。
+- `excluded` 每项必须有非空 `reason`；只有用户明确声明该页属于其他流程时才写
+  `boundary: true`。
+- `ownership.mount` 和 `ownership.note` 必须非空。
+- `pageKeys` 覆盖每个页面，不能碰撞。
+- `rescan` 六条命令齐全，原文来自各产物 `scanner` 字段。
 
-## Page keys
+## 页键算法
 
-Never use the bare filename. Algorithm (`scripts/_lib.py:compute_page_keys`):
+不能直接取文件名。算法见 `scripts/_lib.py:compute_page_keys`：
 
-1. Strip the common leading segments shared by all pages.
-2. If the last two segments are equal, keep one.
-3. Default depth 1.
-4. If the last segment is `index|page|view|main`, depth starts at 2.
-5. Group by current depth; on collision increase depth for each colliding page until unique.
-6. Join with `-`, use only safe characters.
+1. 去掉所有页面共有的前导段。
+2. 如果末两段同名，只保留一层。
+3. 默认深度 1。
+4. 如果最后一段是 `index|page|view|main`，深度从 2 开始。
+5. 按当前深度分组；出现重名就把冲突组里每个页面的深度加一，直到唯一。
+6. 用 `-` 连接，只保留安全字符。
 
-## Determinism
+## 确定性要求
 
-- Same input, two runs, byte-identical output.
-- Arrays sorted by ID codepoint ascending (never `localeCompare`).
-- No timestamps, absolute paths, random numbers, temp dir names.
-- Same ID never changes between runs.
-- Scanner command stored verbatim in `scanner`.
-- Rescan commands stored in `00-scope.json.rescan` and re-run by final audit.
+- 同样输入跑两次，输出逐字相同。
+- 数组按 ID 码点升序排列，不用 `localeCompare`。
+- 不写时间戳、绝对路径、随机数、临时目录名。
+- 同一个 ID 不因重跑而变化。
+- 扫描命令原文写进 `scanner` 字段。
+- 重扫命令写进 `00-scope.json.rescan`，最终审计会重跑并逐项对比。

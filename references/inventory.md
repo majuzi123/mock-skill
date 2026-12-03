@@ -1,17 +1,17 @@
-# S2 Source Inventory
+# S2 源码盘点
 
-## Scanner contract
+## 扫描器共同契约
 
-Every scanner (Python, Node, TS API, Babel) must:
-- read `JSON_OUT` and write structured JSON there; without it, print a human summary;
-- include a top-level `scanner` field with the verbatim command;
-- never read or write `00-scope.json`;
-- never write timestamps, absolute paths, random values;
-- produce byte-identical output on rerun;
-- sort arrays by ID codepoint;
-- leave undecidable facts as `unrecognized`/unresolved rather than guessing.
+每个扫描器（Python、Node、TS API、Babel 均可）必须：
+- 读取 `JSON_OUT`，把结构化 JSON 写到该路径；没有时向标准输出打印人读摘要；
+- 顶层有 `scanner` 字段，保存命令原文；
+- 不读也不写 `00-scope.json`；
+- 不写时间戳、绝对路径、随机值；
+- 重跑输出逐字一致；
+- 数组按 ID 码点排序；
+- 判断不了的事实保留为 `unrecognized`/未解析，不能猜。
 
-Inventory agents report only facts present in code. They do not decide what to screenshot.
+盘点 Agent 只报代码里存在的事实，不决定出不出图。
 
 ## `routes.json`
 
@@ -22,18 +22,17 @@ Inventory agents report only facts present in code. They do not decide what to s
              "evidence": "src/router/index.ts:12"}]}
 ```
 
-- Page IDs are the shared unit for specs, scope, and edges.
-- Multiple URLs on one view are one page.
-- Resolve dynamic imports, aliases, `@/views`.
-- Server-rendered URLs absent from this repo are not pages.
-- Only fall back to `src/pages/*.vue` when the router is empty.
+- 页面 ID 是 specs、scope、跳转边共用的单位。
+- 同一个视图的多个 URL 仍是一个页面。
+- 要解析动态导入、别名、`@/views`。
+- 服务端渲染、且本仓不存在的 URL 不算页面。
+- 只有路由为空时才回退到 `src/pages/*.vue`。
 
 ## `branches.json`
 
-Must cover `v-if`, `v-else-if`, `v-else`, `v-show`, JSX `&&`, ternaries, conditional
-render functions, list-item switches, component-internal conditions, device/breakpoint
-conditions, backend-field conditions, user dimensions (allowlist, gray release,
-permission, identity), entry params, async validation, locale, error codes, legacy shapes.
+必须覆盖 `v-if`、`v-else-if`、`v-else`、`v-show`、JSX `&&`、三元表达式、条件渲染函数、
+列表项开关、组件内部条件、设备/断点条件、后端字段条件、用户维度（白名单、灰度、
+权限、身份）、入口参数、异步校验、语言、错误码、旧版本形态。
 
 ```json
 {"scanner": "node preview/tmp/branches.js",
@@ -42,13 +41,13 @@ permission, identity), entry params, async validation, locale, error codes, lega
                "line": 12, "expr": "item.show"}]}
 ```
 
-ID format `<file>:<line>:<expr>` with trimmed expression. `else` gets its own row with an
-empty expression. IDs are immutable once emitted.
+ID 格式 `<文件>:<行号>:<表达式>`，表达式去首尾空白。`else` 单独一行，表达式为空。
+ID 一旦产出就不再变化。
 
 ## `clickmap.json`
 
-Allowed `kind`: `route | external | overlay | native | data-onClick | custom-event |
-unrecognized | noop`.
+允许的 `kind`：`route | external | overlay | native | data-onClick | custom-event |
+unrecognized | noop`。
 
 ```json
 {"scanner": "node preview/tmp/clickmap.js",
@@ -58,12 +57,11 @@ unrecognized | noop`.
             "effects": ["打开帮助中心"], "targets": ["https://help.example"]}]}
 ```
 
-- Follow addresses to constants/interface fields before declaring external.
-- Unresolvable target is `unrecognized`, never a guess.
-- Overlay controls (dropdown, date, upload, autocomplete, tooltip) each need at least
-  one row unless the page has none.
-- File pickers are `native`, not `overlay`.
-- A close-only action may be its own row.
+- 判定外链前，先追地址到常量或接口字段。
+- 追不到的目标写 `unrecognized`，不能猜。
+- 浮层控件（下拉、日期、上传、自动补全、提示）至少各一行，除非页面没有。
+- 文件选择是 `native`，不是 `overlay`。
+- 只负责关闭的动作可以单独一行。
 
 ## `navgraph.json`
 
@@ -74,15 +72,14 @@ unrecognized | noop`.
             "query": "tab=all", "evidence": ["src/views/home.vue:88"]}]}
 ```
 
-Must cover: target in a variable (collect file-level `pages/x/y` literals first),
-non-router navigation (`location`, `window.open`, host-open), helper call closure,
-logic in shared modules attributed via imports, and brace-balanced function bodies
-(skip braces in params/return types). Wizard next steps and tab/query changes are edges.
-External targets stay in `clickmap`, not here.
+必须覆盖：变量里的目标（先收集文件级 `pages/x/y` 字面量）、非路由跳转（`location`、
+`window.open`、宿主打开）、helper 调用闭包、共享模块里的逻辑（按 import 归属）、
+花括号配平的函数体（跳过参数/返回类型里的花括号）。向导下一步、页签/query 变化都算边。
+外站目标留在 `clickmap`，不进这里。
 
 ## `fields.json`
 
-Only fields the page code actually reads.
+只记录页面代码真正读取的字段。
 
 ```json
 {"scanner": "node preview/tmp/fields.js",
@@ -91,35 +88,35 @@ Only fields the page code actually reads.
              "evidence": ["src/views/home.vue:56"]}]}
 ```
 
-- Use return-type annotations; otherwise map interface names to response messages.
-- Never full-text match contract field names (`key`, `model` cause false positives).
-- Existence-only checks (`v-if`) still count because they affect state.
+- 优先用返回类型注解；没有时把 interface 名映射到响应 message。
+- 不能对契约字段名做全文匹配（`key`、`model` 会误报）。
+- 只做存在性判断（`v-if`）也算，因为它影响状态。
 
 ## `branch-eval.json`
 
-Runs after all specs exist, using each page's scene data (`entry`, `vars`,
-`extraAttrs`, `cgi`, `store`, `kv`).
+在所有 specs 存在后运行，使用每页场景数据（`entry`、`vars`、`extraAttrs`、`cgi`、
+`store`、`kv`）。
 
 ```json
 {"scanner": "node preview/tmp/branch-eval.js",
  "results": [{"id": "src/views/home.vue:12:item.show", "status": "flipped"}]}
 ```
 
-Statuses: `flipped`, `always-true`, `always-false`, `unverified`. Must cover exactly
-the branch IDs in `branches.json`. `always-true`/`always-false` describe the current
-scene set only, not global unreachability.
+状态：`flipped`、`always-true`、`always-false`、`unverified`。必须精确覆盖
+`branches.json` 里的分支 ID。`always-true`/`always-false` 只描述当前场景集，
+不代表全局不可达。
 
-## Starter vs project scanners
+## 起步器与项目扫描器
 
-`preview_scanner.py` is a starter: simple routes, `v-if`/`v-else-if`/`v-show`,
-`@click`/`href`. It returns empty `navgraph` and `fields`. `npm run`/`python3`
-commands go into both the artifact `scanner` field and `00-scope.json.rescan`.
+`preview_scanner.py` 是起步器：简单路由、`v-if`/`v-else-if`/`v-show`、`@click`/`href`。
+`navgraph` 和 `fields` 返回空。`npm run`/`python3` 命令要同时写进产物 `scanner` 字段
+和 `00-scope.json.rescan`。
 
-## Gates
+## 门禁
 
-- five JSON files exist, each with non-empty `scanner`;
-- `routes.page` equals `pages` + `excluded`;
-- IDs unique inside a file;
-- `navgraph.from/to` are known pages;
-- `branch-eval` covers all branches;
-- rerun output matches the on-disk JSON.
+- 五份 JSON 存在，且每份都有非空 `scanner`；
+- `routes.page` 等于 `pages` + `excluded`；
+- 同一文件内 ID 唯一；
+- `navgraph.from/to` 都是已知页面；
+- `branch-eval` 覆盖全部分支；
+- 重跑输出与磁盘 JSON 一致。

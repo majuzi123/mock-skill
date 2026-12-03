@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8.5: group findings by likely repair object for human issue deduplication."""
+"""S8.5：按可能的修复对象给 finding 分组，辅助人工去重。"""
 
 from __future__ import annotations
 

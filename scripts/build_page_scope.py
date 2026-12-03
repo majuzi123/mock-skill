@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S0: finalize 00-scope.json from routes.json plus the user-declared page set."""
+"""S0：从 routes.json 和用户声明的页面集合收口 00-scope.json。"""
 
 from __future__ import annotations
 

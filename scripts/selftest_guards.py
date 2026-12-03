@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: self-test the review and reproduction guards against known-bad inputs."""
+"""S8：用已知坏输入自测审查和复现门禁。"""
 
 from __future__ import annotations
 

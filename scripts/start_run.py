@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One command: init run, bootstrap toolchain, and print readiness."""
+"""一条命令：初始化 run、引导工具链并打印就绪状态。"""
 
 from __future__ import annotations
 

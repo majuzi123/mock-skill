@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: attach source anchors, page goals and obligations to each packet."""
+"""S8：给每个 packet 附加源码锚点、页面目标和义务。"""
 
 from __future__ import annotations
 

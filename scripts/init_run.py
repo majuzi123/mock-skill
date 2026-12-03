@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S0: create the run directory, scope skeleton, manifest and stage ledger."""
+"""S0：创建 run 目录、范围骨架、manifest 和阶段账本。"""
 
 from __future__ import annotations
 

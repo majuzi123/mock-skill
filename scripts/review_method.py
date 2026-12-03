@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: generate UX rules, transitions, transition packets and ledger."""
+"""S8：生成 UX 规则、转换、transition packets 和账本。"""
 
 from __future__ import annotations
 

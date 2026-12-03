@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8.5/S9: validate that every finding carries a terminal, evidenced liveCheck."""
+"""S8.5/S9：校验每条 finding 都有终态且带证据的 liveCheck。"""
 
 from __future__ import annotations
 

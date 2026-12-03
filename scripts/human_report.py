@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8/S9: render a deterministic human-readable run report."""
+"""S8/S9：生成确定性的人读报告。"""
 
 from __future__ import annotations
 

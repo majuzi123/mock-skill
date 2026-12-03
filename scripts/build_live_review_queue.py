@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8.5: build the live reproduction queue from findings, packets and the ledger."""
+"""S8.5：从 findings、packets 和账本生成真实站复现队列。"""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Advance or regress the run stage ledger, refusing skipped stages."""
+"""推进或回退 run 阶段账本，拒绝跳阶段。"""
 
 from __future__ import annotations
 

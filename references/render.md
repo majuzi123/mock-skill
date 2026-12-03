@@ -1,48 +1,45 @@
-# S6 Render, Snapshot, PNG
+# S6 渲染、快照与 PNG
 
-S6 performs four distinct checks that cannot substitute for each other:
-run, state, assertion, offline.
+S6 做四件不能互相替代的检查：能跑、状态对、断言过、离线可开。
 
-## Order for one scene
+## 单个场景的顺序
 
-1. Read `00-scope.json`, `01-env.json`, `specs/<page>.json`, `sources/<page>.json`.
-2. Confirm device, viewport, DPR, mount point.
-3. Start browser context.
-4. Install entry-main-endpoint mock first, then retry/global-error endpoints, then
-   dictionary/validation endpoints.
-5. Open the real page URL with `entry`/query.
-6. Inject `store`, `kv`, `vars`, `extraAttrs`.
-7. Fix clock, locale, timezone; reduce animation.
-8. Wait for fonts, main endpoint, stable page.
-9. Execute spec actions.
-10. Assert the state-unique feature.
-11. Collect newly appearing validation hints and global messages.
-12. Serialize DOM, styles, images, fonts, SVG sprites.
-13. Run `normalize-snapshot`.
-14. Reopen the snapshot at the fixed viewport, confirm mount is non-empty.
-15. Run `shot.js` to produce PNG.
-16. Write `assertions/<page>.json`.
-17. Write `roundtrip/<page>.json` when field mapping exists.
-18. On any failure delete that scene's PNG and HTML; never write `ok: true`.
+1. 读 `00-scope.json`、`01-env.json`、`specs/<page>.json`、`sources/<page>.json`。
+2. 确认设备、视口、DPR、挂载点。
+3. 启动浏览器上下文。
+4. 先装入口主接口 mock，再装重试/全局错误接口，最后装字典/校验接口。
+5. 带 `entry`/query 打开真实页面 URL。
+6. 注入 `store`、`kv`、`vars`、`extraAttrs`。
+7. 固定时钟、语言、时区；减少动画。
+8. 等字体、主接口、页面稳定。
+9. 执行 spec 动作。
+10. 断言该状态独有特征。
+11. 收集新出现的校验提示和全局消息。
+12. 序列化 DOM、样式、图片、字体、SVG sprite。
+13. 运行 `normalize-snapshot`。
+14. 在固定视口重开快照，确认挂载点非空。
+15. 运行 `shot.js` 出 PNG。
+16. 写 `assertions/<page>.json`。
+17. 有字段映射时写 `roundtrip/<page>.json`。
+18. 任何失败都删除该场景 PNG 和 HTML，绝不写 `ok: true`。
 
-The "real page URL" is the local dev server or local production build, never the test or
-production site. Live sites are read-only calibration and reproduction only.
+“真实页面 URL”指本地开发服务或本地生产构建，绝不是测试站或正式站。线上站只用于
+只读校准和复现。
 
-## Mock priority
+## mock 五个位置
 
-1. Project mock switch / test data entry (most stable).
-2. Browser request interception (most common).
-3. Page state injection (store/kv/startup params).
-4. Contract fixtures generated from OpenAPI.
-5. Temporary source instrumentation (local only, must be revertible).
+1. 项目 mock 开关/测试数据入口（最稳定）。
+2. 浏览器请求拦截（最常用）。
+3. 页面状态注入（store/kv/启动参数）。
+4. 由 OpenAPI 生成的契约夹具。
+5. 临时源码注入（仅本地，必须可回滚）。
 
-Never modify business source for one scene. Never replace real components with fake DOM.
+绝不为了单个场景改业务源码。绝不用假 DOM 替换真实组件。
 
-## Interception order
+## 拦截顺序
 
-Entry main endpoint -> retry/global-error endpoints -> dictionary/enum/permission/config
--> validation/async-check/detail endpoints. Match on path, method, query, key request
-fields, and call order/count.
+入口主接口 -> 重试/全局错误接口 -> 字典/枚举/权限/配置 -> 校验/异步检查/详情接口。
+按 path、method、query、关键请求字段、调用顺序/次数匹配。
 
 ```json
 {"endpoint": "GetOrderList", "method": "POST",
@@ -51,57 +48,52 @@ fields, and call order/count.
  "delayMs": 0, "headers": {"content-type": "application/json"}}
 ```
 
-## Actions
+## 动作
 
-Wait for visible/clickable before clicking. Fire `input` and `change` after filling. Use
-typing when a component rejects `fill`. Hover before serializing hover-only layers. For
-pure CSS `:hover`, write computed styles back to the element. Blur for blur-triggered
-validation. For transparent file inputs, disable pointer events before freezing styles.
-Overlays attached to `body` use `shotViewport` and scroll the control above center.
+点击前等可见/可点击。填写后触发 `input` 和 `change`。组件拒绝 `fill` 时用逐字输入。
+序列化 hover-only 层前先 hover。纯 CSS `:hover` 要把计算样式写回元素。
+blur 触发校验时先 blur。透明文件输入在冻结样式前禁用 pointer events。
+挂在 `body` 上的浮层用 `shotViewport`，并把控件滚动到中心以上。
 
-Equivalent constructions record `realPath`, `reasonNotFollowed`, `sameStateAs`.
+等价构造要记录 `realPath`、`reasonNotFollowed`、`sameStateAs`。
 
-## Serialization
+## 序列化
 
-Self-contained HTML:
-- inline all CSS;
-- images inline or data URLs;
-- inline only the font shards this page requested; keep unused `@font-face` fallbacks;
-- resolve relative URLs to absolute before fetching;
-- no `http`, protocol-relative, or site-relative URLs left;
-- remove `script`;
-- write form `value`/`checked`/`selected` back to HTML attributes;
-- every `img` gets pixel width/height;
-- keep SVG sprites with `<use>`;
-- when the component library appends sprites to `body`, copy the whole sprite or used symbols;
-- every `<use>` must resolve to an `id` in the same file;
-- keep classes the page adds to `body`; note external public CSS in `ownership.note`.
+自包含 HTML：
+- 内联全部 CSS；
+- 图片内联或转 data URL；
+- 只内联本页请求到的字体分片，保留未使用的 `@font-face` 回退；
+- 抓取前把相对 URL 解析成绝对 URL；
+- 不留 `http`、协议相对、站点相对 URL；
+- 删除 `script`；
+- 把表单 `value`/`checked`/`selected` 写回 HTML 属性；
+- 每个 `img` 都要有像素宽高；
+- 保留带 `<use>` 的 SVG sprite；
+- 组件库把 sprite 追加到 `body` 时，复制整个 sprite 或用到的 symbol；
+- 每个 `<use>` 都必须解析到同文件里的 `id`；
+- 保留页面加到 `body` 的 class；外部公共 CSS 写进 `ownership.note`。
 
-## Normalization
+## 规范化
 
-Before PNG: resolve framework layout nodes hoisted to `body` using layout data scope; fix
-`<li>`/`<tr>` placed inside plain `<div>`; restore hoisted header operations; remove
-favicon; rewrite external `href` to an offline placeholder; add explicit image dimensions.
-On rerun `moved`, `lists`, `header`, `images` must be 0 and stable. Record gaps; never crop
-to hide a blank screen.
+出 PNG 前：按布局数据作用域还原被提升到 `body` 的框架布局节点；修复放进普通 `<div>`
+的 `<li>`/`<tr>`；还原被提升的页头操作；移除 favicon；把外部 `href` 改成离线占位；
+给图片补显式宽高。重跑时 `moved`、`lists`、`header`、`images` 必须为 0 且稳定。
+记录缺口，绝不靠裁剪掩盖白屏。
 
 ## PNG
 
-`render.js` only opens an existing snapshot and screenshots at the scoped viewport. It
-does not construct pages or execute actions.
+`render.js` 只打开已存在的快照，在声明的视口截图。它不构造页面，也不执行动作。
 
-Checks: snapshot exists; viewport matches device; width/height/dpr positive; mount
-non-empty; no fallback to Songti; no zero-width images; no uncaught exceptions; layout
-stable before/after.
+检查：快照存在；视口匹配设备；宽高/dpr 为正；挂载点非空；没有回退到宋体；
+没有零宽图片；没有未捕获异常；前后布局稳定。
 
-Files:
-- `preview/pages/<pageKey>--<sceneId>.png`
-- non-default locale: `preview/pages/i18n/<pageKey>--<sceneId>.png`
-- snapshot same name, `.html`.
+文件：
+- `preview/pages/<页键>--<场景ID>.png`
+- 非默认语言：`preview/pages/i18n/<页键>--<场景ID>.png`
+- 快照同名，后缀 `.html`。
 
-## Stop conditions
+## 停手条件
 
-Delete the scene's PNG and HTML, and never mark `ok: true`, when: text has no `from`;
-unique feature absent; actual font is Songti; `script` remains; non-inlined resource
-remains; `<use>` unresolved; icon has no size; undeclared viewport; uncaught exception;
-image/font/style load failure; empty mount.
+出现以下情况时删除该场景 PNG 和 HTML，且绝不写 `ok: true`：文案没有 `from`；
+独有特征缺失；实际字体是宋体；`script` 还在；仍有未内联资源；`<use>` 未解析；
+图标没有尺寸；视口未声明；未捕获异常；图片/字体/样式加载失败；挂载点为空。

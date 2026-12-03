@@ -1,98 +1,95 @@
 ---
 name: h5-interaction-review
-description: Audit H5/PC frontend interaction quality from source inventory through rendered offline snapshots, live calibration, UX review and real-site reproduction. Use when a task requires page-state coverage, interaction/UX findings backed by evidence, or an auditable review pipeline rather than ad-hoc clicking.
+description: 从源码盘点、真实页面还原、离线快照、真实站校准到 UX 审查与现场复现的 H5/PC 前端交互质量走查。用于需要页面状态覆盖、带证据的交互/UX 结论，或可审计审查流程而不是临时点点的任务。
 metadata:
-  short-description: Source-inventory + real-page-restoration H5 interaction audit
+  short-description: 源码盘点 + 真实页面还原的 H5 交互走查
 ---
 
-# H5 Interaction Review
+# H5 交互走查
 
-Turn an H5 frontend into an auditable evidence chain:
+把一个 H5 前端变成可审计的证据链：
 
+```text
+源码 -> 页面/条件/点击/跳转/字段盘点 -> 场景规格 -> mock 驱动的真实渲染
+     -> 离线快照 + PNG -> 真实站校准 -> UX 审查包 -> 现场复现 -> issue/修复/回归
 ```
-source -> inventory -> specs -> mock-backed real render -> offline snapshot + PNG
-       -> live calibration -> UX review packets -> live reproduction -> issue/fix/regression
-```
 
-The deliverable is not screenshots. It is a record that answers: what was checked,
-why it was judged, what evidence supports it, and what is still missing.
+最终交付不是截图，而是一份能回答“查了什么、为什么这么判、证据是什么、还缺什么”的记录。
 
-## Non-negotiable rules
+## 不可违反的规则
 
-1. Source code is the source of truth; images are evidence, never guesses.
-2. Split states by user-visible differences, not by every code branch.
-3. Mock only controls inputs. Never replace page structure, styles, or interaction code.
-4. A snapshot must open offline and match its PNG pixel-for-pixel in layout.
-5. Live calibration needs sanitized evidence and explainable fidelity scores.
-6. A review must actually open the referenced images; filenames do not count.
-7. A finding needs live reproduction or an explicit `static-proven` basis.
-8. Only human-confirmed issues may enter implementation.
-9. Fixes regress against the full state set, not just the touched page.
-10. Any "complete/全量" claim requires passing scanners, gates, and verifiable evidence.
+1. 源码是事实来源；图片是证据，不是猜测。
+2. 状态按用户可见差异拆，不按每个代码分支机械拆。
+3. mock 只控制输入，绝不替换页面结构、样式或交互实现。
+4. 快照必须能离线打开，并且和 PNG 在布局上逐像素对应。
+5. 真实站校准必须有脱敏证据和可解释的保真度分数。
+6. 审查必须实际打开引用的图片；只写文件名不算完成。
+7. finding 必须经过现场复现，或明确标为 `static-proven`。
+8. 只有人工确认的问题才能进入实现。
+9. 修复后要对完整状态集回归，不能只回归被改页面。
+10. 任何“完成/全量”声明都必须有扫描器、门禁和可核验证据支撑。
 
-## Stages and gates
+## 阶段与门禁
 
-| Stage | Name | Primary output | Pass condition |
+| 阶段 | 名称 | 主要产物 | 通过条件 |
 |---|---|---|---|
-| S0 | Scope | `preview/run/00-scope.json` | device, viewport, pages, mount, evidence roots, page keys, rescan all present |
-| S1 | Environment | `preview/run/01-env.json`, `preview/tmp/` | Playwright opens a page, service/build usable, fonts pass |
-| S2 | Inventory | `preview/run/02-inventory/*.json` | five inventories have non-empty `scanner`, IDs stable, rescan works |
-| S3 | Specs | `preview/specs/<page>.json` | every branch attributed, each page has main/edge estimates |
-| S3b | Branch eval | `branch-eval.json` | covers every branch ID, results traceable |
-| S4 | Plan | `preview/PLAN.md` | `gate.js plan` exits 0 |
-| S5 | Provenance | `preview/run/sources/<page>.json` | every visible text in main scenes has a verifiable `from` |
-| S6 | Render | `snapshots/*.html`, `pages/*.png`, `assertions/*` | main scenes complete, action scenes assert `ok: true` |
-| S6b | Live calibration | `live-calibration.json`, `fidelity-report.json` | every page live-calibrated or legally waived, fidelity thresholds met |
-| S7 | Audit | `preview/run/AUDIT.json` | `gate.js audit` passes twice with identical `bodySha256` |
-| S8 | UX review | `transition-packets/`, `ai-findings.json` | every packet has image-backed rule results |
-| S8.5 | Live reproduction | `liveCheck` | every finding has a terminal state and evidence |
-| S9 | Fix and regress | issue, MR, release, production check | closed only after merge, release and production verification |
+| S0 | 锁范围 | `preview/run/00-scope.json` | 设备、视口、页面、挂载点、证据仓、页键、重扫命令齐全 |
+| S1 | 环境 | `preview/run/01-env.json`、`preview/tmp/` | Playwright 能开页面、服务/构建可用、字体通过 |
+| S2 | 盘点 | `preview/run/02-inventory/*.json` | 五份盘点有非空 `scanner`，ID 稳定，能重扫 |
+| S3 | 规格 | `preview/specs/<页面>.json` | 每个分支有归属，每页有主流/边界两档预估 |
+| S3b | 分支求值 | `branch-eval.json` | 覆盖全部分支 ID，结果可追溯 |
+| S4 | 计划 | `preview/PLAN.md` | `gate.js plan` 退出 0 |
+| S5 | 溯源 | `preview/run/sources/<页面>.json` | 主流场景每条可见文案都有可核验 `from` |
+| S6 | 渲染 | `snapshots/*.html`、`pages/*.png`、`assertions/*` | 主流场景齐全，动作场景断言 `ok: true` |
+| S6b | 真实站校准 | `live-calibration.json`、`fidelity-report.json` | 每页真实校准或合法豁免，保真度达标 |
+| S7 | 审计 | `preview/run/AUDIT.json` | `gate.js audit` 连续两次通过且 `bodySha256` 一致 |
+| S8 | UX 审查 | `transition-packets/`、`ai-findings.json` | 每个 packet 都有看图后的规则结论 |
+| S8.5 | 现场复现 | `liveCheck` | 每条 finding 有确定状态和证据 |
+| S9 | 修复与回归 | issue、MR、发布、正式站验证 | 只有合入、发布、现网验证后才关闭 |
 
-Never skip a stage. `update_stage.py` enforces dependencies; a failed gate returns to the
-stage that produced the artifact, not to the audit.
+不能跳阶段。`update_stage.py` 会检查依赖；门禁失败时退回产生该产物的阶段，而不是退回审计。
 
-## Roles
+## 角色
 
-- **Fixed programs** (scripts): route/branch/click scanning, screenshots, gates, ID
-  generation, set differences. Same input must produce byte-identical output.
-- **Agent**: explain conditions, merge equivalent states, prepare business data, read
-  images and source to judge UX problems.
-- **Human**: page boundary, business expectation, issue acceptance, MR merge, release.
+- **固定程序**（脚本）：路由/分支/点击扫描、截图、门禁、ID 生成、集合差。同样输入必须逐字相同。
+- **Agent**：解释条件含义、合并等价状态、准备业务数据、看图和源码判断 UX 问题。
+- **人**：页面边界、业务预期、issue 采纳、MR 合入、发布。
 
-A script written by an Agent is not a fixed program until it has tests, positive and
-negative samples, rerun-identity checks, and recorded limitations.
+Agent 写的脚本，只有在有测试、正负样本、重跑一致性检查和已知限制记录后，才算固定程序。
 
-## Entry point
+## 入口
+
+从目标前端仓根目录执行：
 
 ```bash
-python3 scripts/init_run.py --root <frontend-root> --pages src/views/home
-python3 scripts/bootstrap_preview.py --root <frontend-root>
-python3 scripts/check_readiness.py --root <frontend-root>
-node preview/tmp/tools/gate.js plan --root <frontend-root>
-node preview/tmp/tools/gate.js audit --root <frontend-root>
-node preview/tmp/tools/gate.js audit --root <frontend-root> --final --rescan
+python3 <skill>/scripts/init_run.py --root . --pages src/views/home
+python3 <skill>/scripts/bootstrap_preview.py --root .
+python3 <skill>/scripts/check_readiness.py --root .
+node preview/tmp/tools/gate.js plan --root .
+node preview/tmp/tools/gate.js audit --root .
+node preview/tmp/tools/gate.js audit --root . --final --rescan
 ```
 
-All paths in JSON are project-root relative. Absolute paths appear only in
-`00-scope.json.projectRoot` and logs.
+JSON 里的路径一律是项目根相对路径。绝对路径只允许出现在 `00-scope.json.projectRoot` 和日志里。
 
-## References
+## 参考文档
 
-Read only what the current stage needs:
+只读当前阶段需要的内容：
 
-- `references/workflow.md` — stage machine, role split, failure routing.
-- `references/scope.md` — S0 scope schema, page keys, determinism rules.
-- `references/inventory.md` — S2 scanner contract and five inventories.
-- `references/spec.md` — S3/S3b scene schema, actions, assertions, blocked reasons.
-- `references/render.md` — S6 mock order, actions, serialization, snapshot, PNG.
-- `references/live-fidelity.md` — S6b calibration, thresholds, waivers.
-- `references/review.md` — S8 review packets, 20 UX rules, submit rejection rules.
-- `references/reproduction.md` — S8.5 six states, queue, gate, issue eligibility.
-- `references/failure-modes.md` — common mistakes and which gate catches them.
-- `references/scripts-index.md` — script table with determinism and known limits.
+- `README.md` — 项目总览、目录、快速开始、验证与试点。
+- `references/workflow.md` — 阶段机、角色分工、失败退回。
+- `references/scope.md` — S0 结构、页键算法、确定性规则。
+- `references/inventory.md` — S2 扫描器契约和五份盘点。
+- `references/spec.md` — S3/S3b 场景、动作、断言、阻断原因。
+- `references/render.md` — S6 mock 顺序、动作、序列化、快照、PNG。
+- `references/live-fidelity.md` — S6b 校准、阈值、豁免。
+- `references/review.md` — S8 审查包与提交拒绝规则。
+- `references/ux-rules.md` — 20 条 UX 规则（中文权威表）。
+- `references/reproduction.md` — S8.5 六种状态、队列、门禁、issue 资格。
+- `references/failure-modes.md` — 常见错误与门禁如何发现。
+- `references/scripts-index.md` — 脚本表、确定性边界、已知限制。
 
-## Out of scope
+## 不在范围内
 
-This skill covers PC/mobile H5 frontends only. LiteApp, native renderers, and other
-hosts are out of scope. It does not auto-judge business correctness, severity, issue
-acceptance, merge or release.
+本 Skill 只覆盖 PC/手机 H5 前端。LiteApp、原生渲染器和其他宿主形态不在范围内。
+它不会自动判断业务正确性、严重级别、issue 采纳、合并或发布。

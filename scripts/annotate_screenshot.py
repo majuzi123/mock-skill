@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8.5: draw deterministic rectangles on a screenshot for issue evidence."""
+"""S8.5：在截图上绘制确定性的标注框，作为 issue 证据。"""
 
 from __future__ import annotations
 

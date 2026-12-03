@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: build evidence cards, journeys and coverage for the review agent."""
+"""S8：为审查 Agent 生成证据卡、用户旅程和覆盖率。"""
 
 from __future__ import annotations
 

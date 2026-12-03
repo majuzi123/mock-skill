@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finalize a run: write a deterministic artifact index with hashes."""
+"""收口 run：写确定性的产物索引和哈希。"""
 
 from __future__ import annotations
 

@@ -1,9 +1,9 @@
-"""Shared deterministic helpers for the H5 interaction review pipeline.
+"""H5 交互走查流水线共用的确定性辅助函数。
 
-All JSON produced by these helpers is byte-stable for the same input:
-- keys sorted, UTF-8, 2-space indent, trailing newline
-- arrays sorted by ID codepoint where the schema defines an ID
-- no timestamps, absolute paths, or random values
+这些函数产出的 JSON 对同样输入逐字稳定：
+- 键排序、UTF-8、2 空格缩进、末尾换行
+- schema 定义 ID 时，数组按 ID 码点排序
+- 不写时间戳、绝对路径或随机值
 """
 
 from __future__ import annotations

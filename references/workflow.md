@@ -1,21 +1,21 @@
-# Workflow
+# 工作流
 
-## Five layers
+## 五层结构
 
-| Layer | Responsibility | Typical artifacts |
+| 层 | 职责 | 典型产物 |
 |---|---|---|
-| Spec | stages, roles, fields, gates, prohibitions | `SKILL.md`, this file |
-| Orchestration | advance the state machine, dispatch roles, handle blockers | `00-scope.json`, `PLAN.md`, stage ledger |
-| Scanning | extract pages, conditions, clicks, transitions, fields | `02-inventory/*.json` |
-| Runtime | start the real frontend, install mocks, act, assert, serialize, screenshot | `snapshots/`, `pages/`, `assertions/` |
-| Audit | deterministic set differences and gates | `AUDIT.json`, `fidelity-report.json`, `review-coverage.json` |
+| 规范层 | 阶段、角色、字段、门禁、禁止事项 | `SKILL.md`、本文件 |
+| 编排层 | 推进状态机、分派角色、处理阻塞 | `00-scope.json`、`PLAN.md`、阶段账本 |
+| 扫描层 | 提取页面、条件、点击、跳转、字段 | `02-inventory/*.json` |
+| 运行层 | 启动真实前端、安装 mock、执行动作、断言、序列化、截图 | `snapshots/`、`pages/`、`assertions/` |
+| 审计层 | 确定性的集合差和门禁 | `AUDIT.json`、`fidelity-report.json`、`review-coverage.json` |
 
-Orchestration never produces role content. Scanner reports only facts present in code.
-Runtime never accepts its own work. Audit never passes anything by "looks about right".
+编排层只推进状态，不代替角色产出内容。扫描层只报代码里存在的事实。运行层不给自己验收。
+审计层只跑脚本，不靠“看起来差不多”放行。
 
-## Stage ledger
+## 阶段账本
 
-`preview/run/stage-ledger.json`:
+`preview/run/stage-ledger.json`：
 
 ```json
 {
@@ -29,38 +29,37 @@ Runtime never accepts its own work. Audit never passes anything by "looks about 
 }
 ```
 
-Rules:
-- `update_stage.py` refuses to skip a stage or advance with an unmet dependency.
-- A gate failure sets the stage back to the producer of the failed artifact.
-- `currentStage` is the only place stage state is stored.
+规则：
+- `update_stage.py` 拒绝跳阶段，也拒绝在依赖未通过时前进。
+- 门禁失败时，退回产生该失败产物的阶段。
+- 阶段状态只存在 `currentStage` 和 `stages` 里。
 
-## Failure routing
+## 失败退回
 
-| Failure | Route back to |
+| 失败 | 退回 |
 |---|---|
-| missing/invalid scope fields | S0 |
-| Playwright/build/font unavailable | S1 |
-| scanner output not deterministic | S2 |
-| branch without owner, missing estimate | S3 |
-| branch-eval incomplete or unknown branch | S3b |
-| plan gate failure | S4 |
-| text without verifiable source | S5 |
-| render/assert/snapshot failure | S6 |
-| fidelity below threshold, synthetic > 20% | S6b |
-| audit set difference | S7 |
-| packet shape, unread images, missing rule | S8 |
-| reproduction gate failure | S8.5 |
+| 范围字段缺失或非法 | S0 |
+| Playwright、构建或字体不可用 | S1 |
+| 扫描器输出不确定 | S2 |
+| 分支无归属、缺预估 | S3 |
+| 分支求值不完整或分支未知 | S3b |
+| 计划门禁失败 | S4 |
+| 文案没有可核验来源 | S5 |
+| 渲染、断言或快照失败 | S6 |
+| 保真度低于阈值、synthetic 超过 20% | S6b |
+| 审计集合差 | S7 |
+| 包结构、未看图、缺规则 | S8 |
+| 复现门禁失败 | S8.5 |
 
-## Human checkpoints
+## 人工检查点
 
-Only these require a human decision: page boundary, business expectation,
-whether a finding is accepted, whether an MR is merged, whether to release.
-Everything else is script-verified or Agent-produced with evidence.
+只有这些需要人决定：页面边界、业务预期、finding 是否采纳、MR 是否合入、是否发布。
+其余环节由脚本校验，或由 Agent 带证据完成。
 
-## Deliverable question
+## 交付时必须回答
 
-Every stage must be able to answer:
-- What was the input?
-- What did we produce?
-- What is the evidence?
-- What is still missing and why?
+每个阶段都必须能回答：
+- 输入是什么？
+- 产出了什么？
+- 证据是什么？
+- 还缺什么，为什么缺？

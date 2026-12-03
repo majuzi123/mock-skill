@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S6b: validate live calibration records and fidelity thresholds."""
+"""S6b：校验真实站校准记录和保真度阈值。"""
 
 from __future__ import annotations
 

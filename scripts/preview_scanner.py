@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Starter inventory scanner.
+"""起步盘点扫描器。
 
-Supports: simple router routes, Vue v-if/v-else-if/v-else/v-show, @click and href.
-Known limits: navgraph returns no edges, fields returns no fields, variable routes,
-helper closures, data-driven clicks and JSX conditionals are not resolved. A real
-project must add project-specific scanners under preview/tmp/tools/ and record them in
-00-scope.json.rescan.
+支持：简单路由、Vue v-if/v-else-if/v-else/v-show、@click 和 href。
+已知限制：navgraph 不返回边，fields 不返回字段；变量路由、helper 闭包、
+数据驱动点击和 JSX 条件不解析。真实项目必须在 preview/tmp/tools/ 下补充项目
+专用扫描器，并写进 00-scope.json.rescan。
 
-Contract: read JSON_OUT (write JSON there) or print a human summary; include `scanner`;
-never read/write 00-scope.json; never write timestamps or absolute paths; byte-identical
-reruns; arrays sorted by ID codepoint.
+契约：读取 JSON_OUT（把 JSON 写到该路径）或打印人读摘要；包含 `scanner`；
+不读/写 00-scope.json；不写时间戳或绝对路径；重跑逐字一致；数组按 ID 码点排序。
 """
 
 from __future__ import annotations

@@ -1,0 +1,125 @@
+# H5 交互走查 Skill
+
+把 H5/PC 前端变成一条可复核的证据链：
+
+```text
+源码 -> 页面/条件/点击/跳转/字段盘点 -> 场景规格 -> 真实前端渲染
+     -> 离线快照 + PNG -> 真实站校准 -> UX 审查包 -> 现场复现 -> issue/修复/回归
+```
+
+这个仓库实现的是《交互问题走查：从源码盘点到上线回归》附录 A 的 H5 工程规格，不是“让 Agent 随便点点”。
+
+## 这个 Skill 解决什么
+
+- 用源码盘点出页面、条件、点击、跳转和字段，避免只靠人工点点导致漏页。
+- 用可控 mock 让空数据、失败、无权限等难构造状态真实出现。
+- 把每个状态保存成可离线打开的 HTML 和固定视口 PNG。
+- 用 20 条统一 UX 规则逐条审查转换，而不是凭感觉。
+- 每条 finding 必须经过真实站复现，或明确标为 `static-proven`。
+- 门禁检查“查了多少、缺了什么、证据是否真的打开过”，而不是“看起来差不多”。
+
+## 怎么实现的
+
+| 层 | 目录 | 职责 |
+|---|---|---|
+| 规范层 | `SKILL.md`、`references/` | 定义阶段、角色、字段、门禁、禁止事项 |
+| 编排层 | `scripts/init_run.py`、`update_stage.py`、`validate_run.py`、`finalize_run.py` | 推进 S0–S9，拒绝越级，收口产物 |
+| 扫描层 | `scripts/preview_scanner.py` | 起步扫描路由、`v-if`、`@click`、`href`；项目专用扫描器另行补充 |
+| 运行层 | `tools/browser.js`、`tools/shot.js`、`tools/render.js`、`tools/normalize-snapshot.js` | 固定视口、固定时钟、字体注入、截图、快照规范化 |
+| 审计层 | `tools/gate.js` | 做集合差：分支归属、字段喂养、外链出口、未识别点击、快照离线、产物一一对应、重扫一致 |
+| 审查层 | `scripts/build_review.py`、`review_method.py`、`ai_inputs.py`、`review_queue.py` | 建节点/边/动作、20 条规则、转换包、证据卡、提交校验 |
+| 复现层 | `scripts/build_live_review_queue.py`、`apply_live_review.py`、`check_reproduction_gate.py` | 现场复现队列、写回观察、六种状态门禁 |
+| 测试层 | `tests/` | 正向链路 + A.19 的 12 条负向测试 |
+
+## 目录结构
+
+```text
+SKILL.md                      # 入口：状态机、角色、门禁、禁止事项
+README.md                     # 本文件
+references/
+  workflow.md                 # 阶段机与失败退回
+  scope.md                    # S0 范围、页键算法、确定性
+  inventory.md                # S2 五路盘点契约
+  spec.md                     # S3 场景、动作、断言、阻断原因
+  render.md                   # S6 mock 顺序、动作、快照、PNG
+  live-fidelity.md            # S6b 校准与保真阈值
+  review.md                   # S8 审查包与提交校验
+  ux-rules.md                 # 20 条 UX 规则（中文）
+  reproduction.md             # S8.5 六种复现状态与 issue 资格
+  failure-modes.md            # 常见错误与门禁如何发现
+  scripts-index.md            # 脚本清单、确定性边界、已知限制
+scripts/                      # 编排、扫描、审查、复现、报告
+tools/                        # Playwright 截图、gate、流程图、站点图
+tests/                        # pytest 正向/负向测试
+```
+
+## 快速开始
+
+在目标前端仓根目录执行：
+
+```bash
+python3 <skill>/scripts/init_run.py --root . --pages src/views/home --device both
+python3 <skill>/scripts/bootstrap_preview.py --root .
+python3 <skill>/scripts/check_readiness.py --root . --url https://example.com
+node preview/tmp/tools/gate.js plan --root .
+node preview/tmp/tools/gate.js audit --root .
+node preview/tmp/tools/gate.js audit --root . --final --rescan
+```
+
+S1 需要在目标仓 `preview/tmp/` 下安装锁定版 Playwright：
+
+```bash
+cd preview/tmp && npm install
+```
+
+S2 之后按 `references/workflow.md` 推进 S3–S9。没有 specs、mocks、快照和来源时，门禁会拒绝放行。
+
+## UX 规则在哪里
+
+- 中文规则表：`references/ux-rules.md`
+- 规则数据源（脚本生成转换包时使用）：`scripts/review_method.py` 的 `RULES`
+- 审查包与提交拒绝规则：`references/review.md`
+- 组件布局、交互逻辑、样式依赖审计：同一份 `references/ux-rules.md`
+
+20 条规则覆盖：任务与场景、可发现性、视觉层级、视觉语言、布局与空间、尺寸与溢出、导航与定位、文案与术语、数据相关性、数据可读性、输入与选择、操作反馈、恢复与容错、状态与上下文、一致性、可访问性、风险与确认、效率、可信与可追溯、边界状态。
+
+## 验证
+
+```bash
+python3 -m pytest -q
+python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate.py .
+```
+
+当前结果：
+
+- `pytest`：33 项通过。
+- `quick_validate.py`：`Skill is valid!`
+- 负向测试覆盖：删 PNG、删分支归属、删外链出口、快照加外链、快照加回 script、断言 `ok=false`、宋体、synthetic 30%、liveCheck 只有 status、少写 `imagesInspected`、少写规则、`proven` 只写源码不写截图。
+
+## 真实站点只读试点
+
+- 项目：Hoppscotch（Vue 3 前端 + NestJS 后端）
+- 源码：`github.com/hoppscotch/hoppscotch`，commit `f690151`
+- 线上站：`https://hoppscotch.io`
+- 完成：S0 锁范围、S1 Playwright 真机打开、S2 盘点、S6b 线上证据、S8 审查包生成
+- 盘点：20 个页面、60 个模板条件、22 个点击/链接；生成 20 nodes、22 actions、2 packets、21 evidence cards
+- 门禁：缺 specs、分支无归属、点击未识别时按预期退出非 0，并给出可定位 ID
+- 试点发现并修复：`v-if="protocol === 'ws'"` 内嵌引号表达式被旧正则截断；修复后 60 个条件全部保留完整表达式
+
+试点证据与报告：
+
+- `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/trial-report.md`
+- `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/interaction-path-review.html`
+
+## 已知边界
+
+- `preview_scanner.py` 是起步器：`navgraph.json`、`fields.json` 默认空；变量跳转、helper 闭包、数据驱动点击需要项目专用扫描器。
+- 真实站默认只读；写操作必须停下来等授权。
+- 标准化只能消除“每次跑不一样”，不能消除“每次都错得一样”；脚本仍需测试、样本对照和已知限制记录。
+- S9 的 MR 合入、发布、现网验收必须由人负责，不能全自动。
+
+## 语言约定
+
+- 文档、规则、报告、产物字段说明以中文为主。
+- 代码标识符、CLI 参数、JSON 键名、门禁检查 ID 保持英文，便于跨项目和脚本消费；脚本 docstring、注释和用户提示已改为中文。
+- 同一份规则同时存在于脚本数据源和中文规则文档中；修改规则时必须两处同步，并跑测试。

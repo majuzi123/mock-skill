@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: require component-layout pass observations to name the concrete layout facts."""
+"""S8：要求组件布局的 pass 观察写明具体布局事实。"""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: build nodes, edges, actions, candidates and the review HTML."""
+"""S8：构建 nodes、edges、actions、候选项和审查 HTML。"""
 
 from __future__ import annotations
 

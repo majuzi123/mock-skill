@@ -1,40 +1,39 @@
-# Failure Modes
+# 常见错误与门禁
 
-| Mistake | Consequence | Gate that catches it |
+| 错误 | 后果 | 门禁如何发现 |
 |---|---|---|
-| Regex-only routes | dynamic imports/aliases lose pages | route count vs directory spot check |
-| Only `@click` | data clicks/custom events lost | clickmap vs control spot check |
-| navgraph matches only call line | variable/helper jumps lost | orphan page, `flow-closure` |
-| Fixed-length function body | reads next function, fake edges | source spot check, rescan diff |
-| States split too finely | image/cost explosion | `estimate` vs actual scene count |
-| Every branch becomes a scene | duplicate equivalent pictures | scene ID/picture dedupe check |
-| Missing sources | copy not verifiable | `provenance` |
-| Wrong mock level | incomplete page structure | runtime assertion failure |
-| Mock retry endpoint first | page stuck after main failure | stable-state check |
-| Snapshot keeps `script` | state changes on reopen | `snapshot-inline` |
-| External resources not inlined | broken offline | `snapshot-inline` |
-| Font falls back to Songti | untrustworthy screenshot | `font` |
-| Page key collision | files overwrite each other | page key uniqueness |
-| Image without width/height | layout jumps on reopen | `icon-box` |
-| No assertion after action | state unproven | `interaction-assert` |
-| Assertion says "page exists" | false pass | manual spot check + assertion quality |
-| Live site only main flow | empty/error uncalibrated | missing `live-calibration` page |
-| All fixtures waived | no real calibration | synthetic ratio > 20% |
-| Pass without looking | unsupported rule conclusion | `imagesInspected` |
-| Pass without observation | empty judgment | `observation` required |
-| Layout says "normal" | misses vertical/overflow/wrap | `component-layout-audit` |
-| Finding issued without reproduction | false issue reaches dev | `reproduction-gate` |
-| Issue not deduplicated | duplicate tickets | dedupe + issue ledger |
-| Fix regresses only one page | shared component regression | S9 full state set |
+| 只用正则扫路由 | 动态导入、别名漏页 | 路由数量与目录抽查不符 |
+| 只扫 `@click` | 数据点击、自定义事件漏掉 | clickmap 与页面控件抽查不符 |
+| navgraph 只匹配调用行 | 变量/helper 跳转漏边 | 孤儿页、`flow-closure` |
+| 函数体截取固定字符数 | 读进下一个函数，产生假边 | 源码抽查、重扫对比 |
+| 状态拆得太碎 | 图和成本爆炸 | `estimate` 与实际场景数不符 |
+| 每个条件都当场景 | 等价画面重复 | 场景 ID/画面去重检查 |
+| 不写 sources | 文案来源不可核验 | `provenance` |
+| mock 层级不对 | 页面结构不完整 | 运行时断言失败 |
+| 先 mock 重试接口 | 主接口失败后页面卡住 | 稳定态检查 |
+| 快照保留 `script` | 重开时状态变化 | `snapshot-inline` |
+| 外链资源没内联 | 断网打不开 | `snapshot-inline` |
+| 字体回退到宋体 | 截图不可信 | `font` |
+| 页键碰撞 | 文件互相覆盖 | 页键唯一性 |
+| 图片没有宽高 | 重开时布局跳动 | `icon-box` |
+| 动作后没有断言 | 状态未被证明 | `interaction-assert` |
+| 断言只写“页面存在” | 假通过 | 人工抽查 + 断言质量 |
+| 真实站只看主流程 | 空/错误态未校准 | 缺 `live-calibration` 页面 |
+| 夹具全标豁免 | 没有真实校准 | synthetic 比例超过 20% |
+| 没看图就判 pass | 规则结论没有依据 | `imagesInspected` |
+| pass 没有观察 | 空判断 | 必须有 `observation` |
+| 布局只说“正常” | 漏掉竖排、溢出、换行 | `component-layout-audit` |
+| finding 没复现就转 issue | 假问题进开发 | `reproduction-gate` |
+| issue 不去重 | 重复派单 | 查重 + issue 账本 |
+| 修复后只回归单页 | 共享组件回归 | S9 完整状态集 |
 
-## Determinism vs correctness
+## 确定性不等于正确
 
-Determinism only means "same input, same output". A scanner that misses 30% of pages can
-miss them identically every time. Therefore every Agent-written script needs: code review;
-positive samples; negative samples; rerun identity; human sampling; recorded limitations.
+确定性只说明“同样输入，同样输出”。一个漏扫 30% 页面的脚本，可以每次都稳定地漏。
+因此 Agent 写的脚本必须经过：代码审查；正样本；负样本；重跑一致性；人工抽样；
+记录已知限制。
 
-Required negative tests: delete a main PNG; delete a branch owner; delete an external
-exit; add an external resource to a snapshot; add `script` back; set an assertion
-`ok=false`; set the font probe to Songti; set synthetic ratio to 30%; write a `liveCheck`
-with only `status`; drop one `imagesInspected`; drop one rule result; make a `proven`
-finding cite only source and no screenshot. All must fail with a locatable error.
+必跑负向测试：删除一张主流 PNG；删除一个分支归属；删除一个 external 出口；
+把快照资源改成外链；把 `script` 加回去；把断言改成 `ok=false`；把字体探针改成宋体；
+把 synthetic 比例改成 30%；`liveCheck` 只写 `status`；少写一张 `imagesInspected`；
+少写一条规则结果；`proven` finding 只写源码不写截图。以上每条都必须失败，且错误能定位。

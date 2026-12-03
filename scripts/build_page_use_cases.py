@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive page-level use cases from scope and specs (deterministic)."""
+"""从 scope 和 specs 推导页面级用例（确定性）。"""
 
 from __future__ import annotations
 

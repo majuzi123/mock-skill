@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S1: check the runtime toolchain and write 01-env.json."""
+"""S1：检查运行时工具链并写 01-env.json。"""
 
 from __future__ import annotations
 

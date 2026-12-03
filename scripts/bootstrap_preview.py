@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S1: copy the locked toolchain into <root>/preview/tmp and generate starter inventory."""
+"""S1：把锁定工具链复制到 <root>/preview/tmp，并生成起步盘点。"""
 
 from __future__ import annotations
 

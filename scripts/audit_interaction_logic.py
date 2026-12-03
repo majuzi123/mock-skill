@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: verify every action-bearing transition answered its action obligations."""
+"""S8：检查每个带动作的转换是否回答了动作义务。"""
 
 from __future__ import annotations
 

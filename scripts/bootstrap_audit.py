@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit entry: run gate.js audit and record the result."""
+"""审计入口：运行 gate.js audit 并记录结果。"""
 
 from __future__ import annotations
 

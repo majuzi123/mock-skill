@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the stage ledger and required artifacts."""
+"""校验阶段账本和必需产物。"""
 
 from __future__ import annotations
 

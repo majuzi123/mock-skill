@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8.5: write live observations back to findings and the transition ledger."""
+"""S8.5：把现场观察写回 findings 和转换账本。"""
 
 from __future__ import annotations
 

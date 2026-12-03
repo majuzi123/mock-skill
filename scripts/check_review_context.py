@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the review context covers every page and action."""
+"""检查审查上下文是否覆盖每个页面和动作。"""
 
 from __future__ import annotations
 

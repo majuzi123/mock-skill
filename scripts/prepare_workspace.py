@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare an isolated workspace by cloning or checking out a ref."""
+"""通过克隆或检出 ref 准备隔离工作区。"""
 
 from __future__ import annotations
 

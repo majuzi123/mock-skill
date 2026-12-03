@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S8: detect component-library dependencies whose CSS entry is never imported."""
+"""S8：发现组件库依赖存在但从未导入其 CSS 入口的问题。"""
 
 from __future__ import annotations
 
