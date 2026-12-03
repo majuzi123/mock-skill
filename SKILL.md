@@ -65,9 +65,11 @@ Agent 写的脚本，只有在有测试、正负样本、重跑一致性检查�
 python3 <skill>/scripts/init_run.py --root . --pages src/views/home
 python3 <skill>/scripts/bootstrap_preview.py --root .
 python3 <skill>/scripts/check_readiness.py --root .
+python3 <skill>/scripts/build_plan.py --root .
 node preview/tmp/tools/gate.js plan --root .
 node preview/tmp/tools/gate.js audit --root .
 node preview/tmp/tools/gate.js audit --root . --final --rescan
+node preview/tmp/tools/render-scene.js --root . --page <页面> --scene <场景> --url <本地页面URL>
 ```
 
 JSON 里的路径一律是项目根相对路径。绝对路径只允许出现在 `00-scope.json.projectRoot` 和日志里。

@@ -97,6 +97,11 @@ function plan(root) {
   const unowned = branchIds.filter((id) => !coveredBranches.has(id)).sort();
   check(checks, 'branch-attribution', unowned.length === 0, unowned.length ? `unowned branches: ${unowned}` : 'every branch owned');
 
+  const evalIds = new Set((inv['branch-eval']?.results || []).map((item) => item.id));
+  const missingEval = branchIds.filter((id) => !evalIds.has(id)).sort();
+  check(checks, 'branch-eval-coverage', missingEval.length === 0,
+    missingEval.length ? `branch-eval missing: ${missingEval.slice(0, 20)}` : 'branch-eval covers every branch');
+
   const badScene = [];
   for (const spec of specs.values()) {
     for (const scene of spec.scenarios || []) {
@@ -181,6 +186,24 @@ function audit(root, opts) {
   const overlap = (scope.pages || []).filter((p) => (scope.excluded || []).some((e) => e.page === p));
   check(checks, 'scope-pages', routePages.size === declared.size && [...routePages].every((p) => declared.has(p)) && overlap.length === 0,
     `routes=${routePages.size} declared=${declared.size} overlap=${overlap.length}`);
+
+  const legalDevice = ['pc', 'mobile', 'both'].includes(scope.device);
+  check(checks, 'scope-device', legalDevice, `device=${scope.device}`);
+  const viewports = scope.viewports || {};
+  const requiredViewports = scope.device === 'both' ? ['pc', 'mobile'] : [scope.device];
+  const badViewports = legalDevice ? requiredViewports.filter((name) => {
+    const vp = viewports[name];
+    return !vp || !Number.isFinite(vp.width) || !Number.isFinite(vp.height) || !Number.isFinite(vp.dpr)
+      || vp.width <= 0 || vp.height <= 0 || vp.dpr <= 0;
+  }) : ['device-invalid'];
+  check(checks, 'scope-viewports', badViewports.length === 0, `bad=${badViewports} viewports=${Object.keys(viewports)}`);
+
+  const ownership = scope.ownership || {};
+  check(checks, 'scope-ownership', Boolean(String(ownership.mount || '').trim()) && Boolean(String(ownership.note || '').trim()),
+    `mount=${ownership.mount || ''} note=${ownership.note ? 'present' : ''}`);
+
+  const badExcluded = (scope.excluded || []).filter((item) => !item.page || !String(item.reason || '').trim());
+  check(checks, 'scope-excluded', badExcluded.length === 0, badExcluded.map((item) => item.page || '?').join(','));
 
   const branchIds = (inv.branches?.branches || []).map((b) => b.id);
   const covered = new Set();
@@ -299,7 +322,20 @@ function audit(root, opts) {
     for (const scene of mainScenes) {
       const entry = byScene.get(scene.id);
       if (!entry || !(entry.texts || []).length) provenance.push(`${page}:${scene.id}:no-texts`);
-      else if ((entry.texts || []).some((t) => !t.from || String(t.from).includes('..'))) provenance.push(`${page}:${scene.id}:bad-from`);
+      else {
+        for (const text of entry.texts || []) {
+          const from = String(text.from || '');
+          if (!from || from.includes('..')) { provenance.push(`${page}:${scene.id}:bad-from`); continue; }
+          if (/^(api:|@|https?:)/.test(from)) continue;
+          const match = from.match(/^(.*):(\d+)$/);
+          if (!match) { provenance.push(`${page}:${scene.id}:bad-location:${from}`); continue; }
+          const file = path.join(root, match[1]);
+          if (!fs.existsSync(file) || !fs.statSync(file).isFile()) { provenance.push(`${page}:${scene.id}:missing-file:${match[1]}`); continue; }
+          const lines = readText(file).split(/\r?\n/).length;
+          const line = Number(match[2]);
+          if (line < 1 || line > lines) provenance.push(`${page}:${scene.id}:line-out-of-range:${from}`);
+        }
+      }
     }
   }
   check(checks, 'provenance', provenance.length === 0, provenance.slice(0, 20).join('; '));

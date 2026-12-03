@@ -25,7 +25,7 @@
 | 规范层 | `SKILL.md`、`references/` | 定义阶段、角色、字段、门禁、禁止事项 |
 | 编排层 | `scripts/init_run.py`、`update_stage.py`、`validate_run.py`、`finalize_run.py` | 推进 S0–S9，拒绝越级，收口产物 |
 | 扫描层 | `scripts/preview_scanner.py` | 起步扫描路由、`v-if`、`@click`、`href`；项目专用扫描器另行补充 |
-| 运行层 | `tools/browser.js`、`tools/shot.js`、`tools/render.js`、`tools/normalize-snapshot.js` | 固定视口、固定时钟、字体注入、截图、快照规范化 |
+| 运行层 | `tools/render-scene.js`、`tools/render.js`、`tools/shot.js`、`tools/normalize-snapshot.js` | mock 拦截、动作、断言、DOM 序列化、快照、PNG |
 | 审计层 | `tools/gate.js` | 做集合差：分支归属、字段喂养、外链出口、未识别点击、快照离线、产物一一对应、重扫一致 |
 | 审查层 | `scripts/build_review.py`、`review_method.py`、`ai_inputs.py`、`review_queue.py` | 建节点/边/动作、20 条规则、转换包、证据卡、提交校验 |
 | 复现层 | `scripts/build_live_review_queue.py`、`apply_live_review.py`、`check_reproduction_gate.py` | 现场复现队列、写回观察、六种状态门禁 |
@@ -61,6 +61,7 @@ tests/                        # pytest 正向/负向测试
 python3 <skill>/scripts/init_run.py --root . --pages src/views/home --device both
 python3 <skill>/scripts/bootstrap_preview.py --root .
 python3 <skill>/scripts/check_readiness.py --root . --url https://example.com
+python3 <skill>/scripts/build_plan.py --root .
 node preview/tmp/tools/gate.js plan --root .
 node preview/tmp/tools/gate.js audit --root .
 node preview/tmp/tools/gate.js audit --root . --final --rescan
@@ -71,6 +72,15 @@ S1 需要在目标仓 `preview/tmp/` 下安装锁定版 Playwright：
 ```bash
 cd preview/tmp && npm install
 ```
+
+渲染单个场景：
+
+```bash
+node preview/tmp/tools/render-scene.js --root . --page src/views/home --scene 空列表 \
+  --url http://127.0.0.1:5173/home
+```
+
+`scene.cgi` 控制接口返回，`preview/mocks/endpoints.json` 把 endpoint 名映射到请求路径；`scene.actions` 执行点击/填写等动作；`scene.assert` 证明状态独有特征。
 
 S2 之后按 `references/workflow.md` 推进 S3–S9。没有 specs、mocks、快照和来源时，门禁会拒绝放行。
 

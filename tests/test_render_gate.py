@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from conftest import audit, load_json, plan, run
+from conftest import audit, load_json, plan, run, write_json
 
 
 def test_plan_and_audit_pass(run_root: Path) -> None:
@@ -45,3 +45,36 @@ def test_toolchain_layout_matches_consumers(run_root: Path) -> None:
     assert (run_root / "preview/tmp/tools/gate.js").is_file()
     assert (run_root / "preview/tmp/tools/_lib.js").is_file()
     assert (run_root / "preview/tmp/tools/render.js").is_file()
+
+
+def test_build_plan_writes_plan(run_root: Path, skill_root: Path) -> None:
+    proc = run([sys.executable, str(skill_root / "scripts/build_plan.py"), "--root", str(run_root)], run_root)
+    assert proc.returncode == 0, proc.stdout
+    plan_md = (run_root / "preview/PLAN.md").read_text(encoding="utf-8")
+    assert "src/views/home" in plan_md
+    assert "页面与预估" in plan_md
+
+
+def test_scope_device_gate_rejects(run_root: Path) -> None:
+    scope_path = run_root / "preview/run/00-scope.json"
+    scope = load_json(scope_path)
+    scope["device"] = "tablet"
+    write_json(scope_path, scope)
+    proc = audit(run_root)
+    assert proc.returncode != 0
+    assert any(c["id"] == "scope-device" and not c["ok"] for c in load_json(run_root / "preview/run/AUDIT.json")["checks"])
+
+
+def test_branch_eval_coverage_gate_rejects(run_root: Path) -> None:
+    path = run_root / "preview/run/02-inventory/branch-eval.json"
+    write_json(path, {"scanner": "fixture", "results": []})
+    proc = plan(run_root)
+    assert proc.returncode != 0
+    assert "branch-eval" in proc.stdout
+
+
+def test_render_scene_tool_is_copied(run_root: Path) -> None:
+    tool = run_root / "preview/tmp/tools/render-scene.js"
+    assert tool.is_file()
+    proc = run(["node", "--check", str(tool)], run_root)
+    assert proc.returncode == 0, proc.stdout

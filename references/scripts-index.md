@@ -10,6 +10,7 @@
 | `scripts/start_run.py` | 一次完成 init + readiness | 确定性 | CLI | run + readiness | 网络/权限会阻塞 | smoke |
 | `scripts/prepare_workspace.py` | 克隆/检出隔离工作区 | 确定性 | 仓库 URL/commit | workspace | 需要网络 | smoke |
 | `scripts/bootstrap_preview.py` | 拷贝工具链、生成起步盘点 | 确定性 | root | `preview/tmp/`、inventory | 起步器不代表完整扫描 | `test_scanner_determinism.py` |
+| `scripts/build_plan.py` | 生成 `preview/PLAN.md` | 确定性 | scope/inventory/specs | `PLAN.md` | 缺失项只报已编码规则 | `test_render_gate.py` |
 | `scripts/preview_scanner.py` | 起步扫描路由、分支、点击 | 确定性 | 源码树 | 5 份 JSON | navgraph/fields 为空 | `test_scanner_determinism.py` |
 | `scripts/check_readiness.py` | 检查 Python/Node/Git/浏览器/工具链 | 确定性 | root | `01-env.json` | 只检查已编码条件 | `test_render_gate.py` |
 | `scripts/build_page_scope.py` | 从 routes + 用户页面构建 scope | 确定性 | routes/CLI | `00-scope.json` | 需要先有 routes | `test_scope.py` |
@@ -26,8 +27,9 @@
 
 | 脚本 | 作用 | 确定性 | 已知限制 |
 |---|---|---|---|
+| `tools/render-scene.js` | 安装 mock、打开真实前端、执行动作、断言、序列化、出快照和 PNG | 确定性 | 动作/序列化只覆盖已编码能力；项目 adapter 仍需补充 |
 | `tools/shot.js` | 打开已有快照并截图 | 确定性 | 不建页面、不点击、不 mock |
-| `tools/render.js` | 按 specs 批量截图 | 确定性 | 需要已有快照 |
+| `tools/render.js` | 按 specs 批量重截已有快照 | 确定性 | 需要先用 render-scene 生成快照 |
 | `tools/normalize-snapshot.js` | 修复被提升的布局/列表/页头/图片 | 确定性 | 只处理已识别 DOM 问题 |
 | `tools/fonts.js` | 字体栈与回退 | 确定性 | 需要字体文件存在 |
 | `tools/browser.js` | 解析锁定版 Playwright/Chromium | 确定性 | 需要 lockfile 安装 |
