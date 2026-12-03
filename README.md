@@ -102,9 +102,10 @@ python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate
 
 当前结果：
 
-- `pytest`：33 项通过。
+- `pytest`：46 项通过。
 - `quick_validate.py`：`Skill is valid!`
-- 负向测试覆盖：删 PNG、删分支归属、删外链出口、快照加外链、快照加回 script、断言 `ok=false`、宋体、synthetic 30%、liveCheck 只有 status、少写 `imagesInspected`、少写规则、`proven` 只写源码不写截图。
+- 正向链路：plan -> audit -> audit --final --rescan，包含 review packet、全 pass 结果提交、组件布局/交互逻辑/样式依赖/复现门禁。
+- 负向测试覆盖：删 PNG、删分支归属、删外链出口、快照加外链、快照加回 script、断言 `ok=false`、宋体、字体探针空、synthetic 30%、liveCheck 只有 status、少写 `imagesInspected`、少写规则、`proven` 只写源码不写截图、删 `PLAN.md`、审查未完成、组件布局审计失败、复现门禁失败、未知 evidenceRoot、blocked 缺证据、样式依赖未登记 productDefects。
 
 ## 真实站点只读试点
 
@@ -115,15 +116,21 @@ python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate
 - 盘点：20 个页面、60 个模板条件、22 个点击/链接；生成 20 nodes、22 actions、2 packets、21 evidence cards
 - 门禁：缺 specs、分支无归属、点击未识别时按预期退出非 0，并给出可定位 ID
 - 试点发现并修复：`v-if="protocol === 'ws'"` 内嵌引号表达式被旧正则截断；修复后 60 个条件全部保留完整表达式
+- 注意：Hoppscotch 试点只完成了“只读线上采集 + 冷冻 DOM 快照”的序列化验证，**不是 S6 的 mock 驱动真实前端渲染**。完整 monorepo mock 需要 pnpm 安装、环境变量和 GraphQL/REST 契约夹具，本次未完成。
+- S6 mock 能力另有独立验证：`/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/mock-demo/preview`，三个场景分别渲染出“正常 / 空列表 / 失败”状态，PNG 哈希不同、快照只含各自状态文案。
 
 试点证据与报告：
 
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/trial-report.md`
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/interaction-path-review.html`
 
-## 已知边界
+## 已知边界与未实现清单
 
 - `preview_scanner.py` 是起步器：`navgraph.json`、`fields.json` 默认空；变量跳转、helper 闭包、数据驱动点击需要项目专用扫描器。
+- `state/*.cjs`（analyze/assist/cli/construct/core/cover/fixtures/gate/lineage/observe/partition/preserve/refine/run/runtime/verify）**未实现**。附录 A 本身也把它们标为可选、窄子集；本仓库不声称具备状态模型能力。源码来源链校验目前只由 `gate.js` 的 `provenance` 检查承担。
+- `preview/tmp/flows/*.js` 和 `_sitemap.js` 的**生成器未实现**。`tools/flow.js`、`tools/sitemap.js` 只消费人工或 Agent 写好的定义；没有定义时 `--final` 会失败。
+- `render-scene.js` 已实现 mock 拦截、状态注入、动作、断言、序列化、规范化、`assertions/<page>.json` 写回和主流场景溯源检查；**未实现**自动字段翻译往返（`roundtrip/<page>.json` 需要项目脚本或 Agent 生成）、纯 CSS `:hover` 计算样式写回、`shotViewport` 专用浮层滚动策略。
+- Hoppscotch 这类 monorepo 的**完整 mock 渲染未跑通**：需要安装依赖、配置环境、准备 GraphQL/REST 契约夹具；当前只做了只读线上校准和冷冻快照。
 - 真实站默认只读；写操作必须停下来等授权。
 - 标准化只能消除“每次跑不一样”，不能消除“每次都错得一样”；脚本仍需测试、样本对照和已知限制记录。
 - S9 的 MR 合入、发布、现网验收必须由人负责，不能全自动。

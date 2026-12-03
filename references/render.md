@@ -97,3 +97,26 @@ blur 触发校验时先 blur。透明文件输入在冻结样式前禁用 pointe
 出现以下情况时删除该场景 PNG 和 HTML，且绝不写 `ok: true`：文案没有 `from`；
 独有特征缺失；实际字体是宋体；`script` 还在；仍有未内联资源；`<use>` 未解析；
 图标没有尺寸；视口未声明；未捕获异常；图片/字体/样式加载失败；挂载点为空。
+
+## 当前实现边界
+
+`tools/render-scene.js` 已实际执行：
+
+- 读取 `scene.cgi` + `preview/mocks/endpoints.json`，用 `page.route` 拦截；
+- 注入 `vars/store/kv/extraAttrs`，带 `entry` 打开本地真实路由；
+- 执行 `click/text/fill/type/hover/blur/eval/wait`；
+- 执行 `textContains/textMissing/selectorExists/selectorText` 断言；
+- 主流场景检查 `sources/<page>.json`：缺记录、缺 `from`、界面文字没有对应来源都会失败；
+- 内联 CSS/图片，删除 `script`，补 `img` 宽高；
+- 调用 `normalize-snapshot.js` 并二次规范化校验稳定性，把两轮统计写入报告；
+- 序列化后自检 `script`、外链、`css-url`、`<use>` 和 `img` 宽高；
+- 用 MutationObserver 收集动作后新增的校验/全局提示，写入 `prompts`；
+- 有动作的场景写 `preview/run/assertions/<page>.json`；
+- 失败时删除该场景刚写出的 PNG 和 HTML。
+
+仍需 Agent/项目补：
+
+- 字段翻译往返 `preview/run/roundtrip/<page>.json`；`spec.mapping=true` 时 `gate.js audit` 会拒绝缺失或 `ok!=true`。
+- 纯 CSS `:hover` 的计算样式写回；当前只保证 hover 后进入 DOM 的浮层。
+- `body` 浮层的专用 `shotViewport` 滚动策略；当前默认截取声明视口。
+- 字体只做了 url() 全量内联，没有按 unicode-range 精细裁到本页实际分片；组件库 sprite 归位等复杂结构仍需项目 adapter。

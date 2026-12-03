@@ -78,4 +78,6 @@ function main() {
   process.stdout.write(JSON.stringify({ ok: stable, stats }) + '\n');
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = { normalize };

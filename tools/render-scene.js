@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const L = require('./_lib');
+const { normalize } = require('./normalize-snapshot');
 
 function loadPlaywright() {
   for (const name of ['playwright-core', 'playwright']) {
@@ -28,6 +29,42 @@ function parseArgs(argv) {
 function endpointMap(root) {
   const file = path.join(root, 'preview/mocks/endpoints.json');
   return fs.existsSync(file) ? L.readJson(file) : {};
+}
+
+function loadSource(root, pageId, sceneId) {
+  const file = path.join(root, 'preview/run/sources', `${pageId}.json`);
+  if (!fs.existsSync(file)) return { exists: false, texts: [] };
+  const data = L.readJson(file);
+  const entry = (data.scenes || []).find((item) => (item.sceneId || item.scene) === sceneId);
+  return { exists: true, entry, texts: entry ? (entry.texts || []) : [] };
+}
+
+function checkSourceTexts(source, bodyText) {
+  const compact = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const haystack = compact(bodyText);
+  const missing = (source.texts || [])
+    .filter((item) => item && item.text)
+    .filter((item) => !haystack.includes(compact(item.text)))
+    .map((item) => item.text);
+  const noFrom = (source.texts || []).filter((item) => !String(item.from || '').trim()).map((item) => item.text || '?');
+  return { missing, noFrom };
+}
+
+function writeAssertion(root, pageId, sceneId, assertion) {
+  const file = path.join(root, 'preview/run/assertions', `${pageId}.json`);
+  let data = { page: pageId, scenes: [] };
+  if (fs.existsSync(file)) {
+    try { data = L.readJson(file); } catch (err) { data = { page: pageId, scenes: [] }; }
+  }
+  data.page = pageId;
+  data.scenes = (data.scenes || []).filter((item) => (item.id ?? item.scene) !== sceneId);
+  data.scenes.push({
+    id: sceneId,
+    ok: Boolean(assertion.ok),
+    evidence: assertion.evidence || assertion.detail || '',
+  });
+  data.scenes.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  L.writeJson(file, data);
 }
 
 function patchFor(scene, name, map) {
@@ -121,9 +158,55 @@ async function serialize(page) {
       images[src] = { data, w: img.naturalWidth || img.width || 1, h: img.naturalHeight || img.height || 1 };
     }
 
+    for (const field of document.querySelectorAll('input, textarea, select')) {
+      if (field.tagName === 'INPUT') {
+        field.setAttribute('value', field.value ?? '');
+        if (field.checked) field.setAttribute('checked', '');
+        else field.removeAttribute('checked');
+      } else if (field.tagName === 'TEXTAREA') {
+        field.textContent = field.value ?? '';
+      } else if (field.tagName === 'SELECT') {
+        for (const option of field.options) {
+          if (option.selected) option.setAttribute('selected', '');
+          else option.removeAttribute('selected');
+        }
+      }
+    }
+
     let html = document.documentElement.outerHTML;
     return { html, sheets, images };
   });
+}
+
+function snapshotIssues(html) {
+  const issues = [];
+  if (/<script\b/i.test(html)) issues.push('script');
+  const attrs = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+  let match;
+  while ((match = attrs.exec(html)) !== null) {
+    const value = match[1].trim();
+    if (/^(https?:)?\/\//i.test(value) || (value.startsWith('/') && !value.startsWith('//'))) {
+      issues.push(`external:${value.slice(0, 60)}`);
+    }
+  }
+  if (/url\(\s*['"]?(?:https?:)?\/\//i.test(html)) issues.push('css-url');
+  if (/@import\s+(?:url\()?['"]?(?:https?:)?\/\//i.test(html)) issues.push('css-import');
+  const ids = new Set();
+  let idMatch;
+  const idRe = /\bid\s*=\s*["']([^"']+)["']/gi;
+  while ((idMatch = idRe.exec(html)) !== null) ids.add(idMatch[1]);
+  const useRe = /<(?:use|image)\b[^>]*(?:href|xlink:href)\s*=\s*["']#([^"']+)["']/gi;
+  while ((match = useRe.exec(html)) !== null) {
+    if (!ids.has(match[1])) issues.push(`use-missing:${match[1]}`);
+  }
+  const imgRe = /<img\b[^>]*>/gi;
+  while ((match = imgRe.exec(html)) !== null) {
+    const tag = match[0];
+    const w = /\bwidth\s*=\s*["']?(\d+(?:\.\d+)?)/i.exec(tag);
+    const h = /\bheight\s*=\s*["']?(\d+(?:\.\d+)?)/i.exec(tag);
+    if (!w || !h || Number(w[1]) <= 0 || Number(h[1]) <= 0) issues.push('img-size');
+  }
+  return issues;
 }
 
 function inlineHtml(serialized) {
@@ -206,9 +289,32 @@ async function main() {
 
   await page.addInitScript((data) => {
     window.__H5_SCENE__ = data;
+    window.__H5_PROMPTS__ = [];
     for (const [key, value] of Object.entries(data.kv || {})) {
       localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
     }
+    const selectors = '[role="alert"], .error, .invalid, .ant-form-item-explain, [class*="toast"], [class*="message"], [class*="error"], [class*="invalid"], [aria-invalid="true"]';
+    const record = (node) => {
+      if (!(node instanceof Element)) return;
+      const targets = [];
+      if (node.matches(selectors)) targets.push(node);
+      node.querySelectorAll(selectors).forEach((item) => targets.push(item));
+      for (const target of targets) {
+        const text = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text || text.length > 200) continue;
+        if (window.__H5_PROMPTS__.some((item) => item.text === text)) continue;
+        window.__H5_PROMPTS__.push({ text, tag: target.tagName.toLowerCase(), cls: String(target.className || '').slice(0, 80) });
+      }
+    };
+    document.addEventListener('DOMContentLoaded', () => {
+      const root = document.body || document.documentElement;
+      new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          mutation.addedNodes.forEach(record);
+          if (mutation.type === 'characterData') record(mutation.target.parentElement);
+        }
+      }).observe(root, { subtree: true, childList: true, characterData: true });
+    });
   }, { vars: scene.vars || {}, store: scene.store || {}, kv: scene.kv || {}, extraAttrs: scene.extraAttrs || {} });
 
   let target = baseUrl;
@@ -219,28 +325,70 @@ async function main() {
 
   await act(page, scene.actions);
   const assertion = await assertScene(scene, page);
-  if (!assertion.ok) {
+  const prompts = await page.evaluate(() => (window.__H5_PROMPTS__ || []).slice(0, 50));
+
+  const cleanup = () => {
+    for (const rel of [htmlRel, pngRel]) {
+      const file = path.join(root, rel);
+      try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (err) { /* 忽略清理失败 */ }
+    }
+  };
+
+  const fail = async (message, extra) => {
+    cleanup();
     await browser.close();
     L.writeJson(path.join(root, 'preview/run/render-scene-report.json'), {
-      ok: false, page: pageId, scene: sceneId, assertion, errors,
+      ok: false, page: pageId, scene: sceneId, assertion, errors, ...(extra || {}),
     });
-    console.error(`断言失败: ${assertion.detail}`);
+    console.error(message);
     process.exit(1);
-  }
-  if (errors.length) {
-    await browser.close();
-    L.writeJson(path.join(root, 'preview/run/render-scene-report.json'), {
-      ok: false, page: pageId, scene: sceneId, assertion, errors,
-    });
-    console.error(`页面异常: ${errors.join('; ')}`);
-    process.exit(1);
+  };
+
+  if (!assertion.ok) await fail(`断言失败: ${assertion.detail}`);
+  if (errors.length) await fail(`页面异常: ${errors.join('; ')}`);
+
+  const bodyText = await page.evaluate(() => document.body.innerText || '');
+  const source = loadSource(root, pageId, sceneId);
+  const requireSource = L.isMainScene(scene) && !args['allow-missing-sources'];
+  let sourceCheck = { required: requireSource, exists: source.exists, missing: [], noFrom: [] };
+  if (requireSource) {
+    if (!source.exists || !source.entry || !source.texts.length) {
+      await fail(`缺少溯源: ${pageId} / ${sceneId}`);
+    }
+    sourceCheck = { ...sourceCheck, ...checkSourceTexts(source, bodyText) };
+    if (sourceCheck.noFrom.length) await fail(`文案缺少 from: ${sourceCheck.noFrom.join(', ')}`);
+    if (sourceCheck.missing.length) await fail(`界面文字没有溯源: ${sourceCheck.missing.join(', ')}`);
   }
 
   const serialized = await serialize(page);
-  const html = inlineHtml(serialized);
+  const rawHtml = inlineHtml(serialized);
+  const normalized = normalize(rawHtml);
+  const second = normalize(normalized.html);
+  const structural = normalized.stats.moved + normalized.stats.lists + normalized.stats.header;
+  if (structural > 0) {
+    await fail(`快照规范化仍有未修复结构: ${JSON.stringify(normalized.stats)}`);
+  }
+  if (second.html !== normalized.html) {
+    await fail('快照规范化不稳定：第二次输出与第一次不同');
+  }
+  const html = normalized.html;
+  const snapshotProblems = snapshotIssues(html);
+  if (snapshotProblems.length) {
+    await fail(`快照自检失败: ${snapshotProblems.slice(0, 10).join(', ')}`);
+  }
   const htmlPath = path.join(root, htmlRel);
   fs.mkdirSync(path.dirname(htmlPath), { recursive: true });
   fs.writeFileSync(htmlPath, html, 'utf8');
+
+  let assertionPath = '';
+  if (L.hasActions(scene)) {
+    writeAssertion(root, pageId, sceneId, {
+      ok: true,
+      detail: assertion.detail,
+      evidence: scene.assert?.evidence || assertion.detail,
+    });
+    assertionPath = `preview/run/assertions/${pageId}.json`;
+  }
 
   const offline = await context.newPage();
   await offline.setContent(html, { waitUntil: 'load' });
@@ -258,6 +406,11 @@ async function main() {
     url: baseUrl,
     entry: scene.entry || '',
     assertion,
+    sourceCheck,
+    prompts,
+    normalize: normalized.stats,
+    normalizeRerun: second.stats,
+    assertionFile: assertionPath,
     snapshot: htmlRel.split(path.sep).join('/'),
     png: pngRel.split(path.sep).join('/'),
     mocks: Object.keys(scene.cgi || {}),

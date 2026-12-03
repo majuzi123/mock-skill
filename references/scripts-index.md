@@ -27,10 +27,10 @@
 
 | 脚本 | 作用 | 确定性 | 已知限制 |
 |---|---|---|---|
-| `tools/render-scene.js` | 安装 mock、打开真实前端、执行动作、断言、序列化、出快照和 PNG | 确定性 | 动作/序列化只覆盖已编码能力；项目 adapter 仍需补充 |
+| `tools/render-scene.js` | 安装 mock、打开真实前端、执行动作、断言、检查主流场景溯源、序列化、normalize、写 `assertions/<page>.json`、出快照和 PNG | 确定性 | 不自动做字段翻译 roundtrip；纯 CSS `:hover` 写回和 `shotViewport` 浮层策略未实现；`--allow-missing-sources` 仅用于 smoke，不用于交付 |
 | `tools/shot.js` | 打开已有快照并截图 | 确定性 | 不建页面、不点击、不 mock |
 | `tools/render.js` | 按 specs 批量重截已有快照 | 确定性 | 需要先用 render-scene 生成快照 |
-| `tools/normalize-snapshot.js` | 修复被提升的布局/列表/页头/图片 | 确定性 | 只处理已识别 DOM 问题 |
+| `tools/normalize-snapshot.js` | 修复被提升的布局/列表/页头/图片；被 `render-scene.js` 在出图前调用 | 确定性 | 只处理已识别 DOM 问题；统计写入 render-scene 报告 |
 | `tools/fonts.js` | 字体栈与回退 | 确定性 | 需要字体文件存在 |
 | `tools/browser.js` | 解析锁定版 Playwright/Chromium | 确定性 | 需要 lockfile 安装 |
 | `tools/embed-check.js` | 检查 PDF 图片是否被降采样 | 确定性 | 只比宽度 |
@@ -38,6 +38,40 @@
 | `tools/sitemap.js` | 页面关系总图 PDF | 确定性 | 需要 navgraph + sitemap + 截图 |
 | `tools/load-specs.js` | 读取并检查 specs | 确定性 | — |
 | `scripts/check_live_fidelity.py` | 校验校准记录 | 确定性 | 不采集真实站 |
+
+## 可选状态模块（未实现）
+
+附录 A 的 `state/*.cjs` 是可选、窄子集能力，本仓库**没有实现**：
+
+| 脚本 | 状态 | 说明 |
+|---|---|---|
+| `state/analyze.cjs`、`state/construct.cjs`、`state/cover.cjs`、`state/partition.cjs`、`state/refine.cjs` | 未实现 | 条件分析、状态构造、覆盖、分片 |
+| `state/core.cjs`、`state/runtime.cjs`、`state/run.cjs`、`state/verify.cjs` | 未实现 | 运行核验、checkpoint、receipt |
+| `state/lineage.cjs` | 未实现 | 源码映射/来源链；当前由 `gate.js` 的 `provenance` 检查承担 |
+| `state/fixtures.cjs`、`state/observe.cjs`、`state/assist.cjs`、`state/preserve.cjs`、`state/gate.cjs`、`state/cli.cjs` | 未实现 | 夹具、观察、辅助、保留、门禁、CLI |
+
+未实现的脚本不作为交付证据；需要时由项目自行实现并补正负样本测试。
+
+## gate.js 检查范围
+
+`plan`：
+- 六份盘点、scanner/rescan、pageKeys、规格、两档预估、分支归属、scene ID；
+- 设备与视口声明；
+- `preview/PLAN.md` 存在，且包含范围与环境、视口、页面与预估、缺失与阻塞、需要人工确认、工具链与启动，并列出每个范围页面。
+
+`audit`：
+- 范围/设备/视口/归属/排除、分支覆盖、字段喂养、外链出口、未识别点击；
+- 产物文件、快照离线、设备场景、图标宽高、动作断言；
+- `mapping: true` 页面的 `roundtrip/<page>.json`；
+- 溯源 `from` 存在、文件存在、行号不越界；`@名字/路径:行` 必须命中 `evidenceRoots`；`blocked` 必须有原因和证据；
+- 字体探针必须至少有一个非空字体样本，且字体在允许集合；
+- 导航闭包、entry 类型、两次哈希一致。
+
+`audit --final` 追加：
+- `PLAN.md`、边界图/流程图/总图/分区图、diagram-sources；
+- 每个 transition packet 有审查结果，`imagesInspected` 与 `imagesToInspect` 完全一致，规则覆盖完整，ledger 无 pending；
+- `component-layout-audit.json`、`interaction-logic-audit.json`、`reproduction-gate.json` 的 `ok=true`；
+- `style-deps.json` 的 `missingCss` 非空时，必须已在 `productDefects.json` 登记。
 
 ## 审查、复现与报告
 

@@ -141,7 +141,41 @@ def build_run(tmp_path: Path) -> Path:
         "allowedFonts": ["Noto Sans SC"],
         "samples": [{"selector": "body", "fonts": ["Noto Sans SC"]}],
     })
+
+    assert run([sys.executable, str(SCRIPTS / "build_plan.py"), "--root", str(root)], root).returncode == 0
+
+    for script in ("build_review.py", "review_method.py", "ai_inputs.py"):
+        proc = run([sys.executable, str(SCRIPTS / script), "--root", str(root)], root)
+        assert proc.returncode == 0, f"{script}: {proc.stdout}"
+    submit_review_results(root)
+    for script in ("audit_component_layout.py", "audit_interaction_logic.py",
+                   "check_style_deps.py", "check_reproduction_gate.py"):
+        proc = run([sys.executable, str(SCRIPTS / script), "--root", str(root)], root)
+        assert proc.returncode == 0, f"{script}: {proc.stdout}"
     return root
+
+
+def submit_review_results(root: Path) -> None:
+    """给每个 transition packet 写一份全 pass 的审查结果，走正式 submit 校验。"""
+    run_dir = root / "preview/run"
+    results_dir = run_dir / "transition-results"
+    for packet_path in sorted((run_dir / "transition-packets").glob("*.json")):
+        packet = load_json(packet_path)
+        result = {
+            "transitionId": packet["transitionId"],
+            "verdict": "pass",
+            "imagesInspected": list(packet.get("imagesToInspect") or []),
+            "ruleResults": [
+                {"ruleId": rule_id, "status": "pass", "observation": "测试夹具：未发现该规则相关问题"}
+                for rule_id in packet.get("reviewRules") or []
+            ],
+            "findings": [],
+        }
+        result_path = results_dir / f"{packet['transitionId']}.json"
+        write_json(result_path, result)
+        proc = run([sys.executable, str(SCRIPTS / "review_queue.py"), "submit",
+                    str(result_path), "--root", str(root)], root)
+        assert proc.returncode == 0, f"review_queue: {proc.stdout}"
 
 
 @pytest.fixture()

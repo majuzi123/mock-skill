@@ -91,6 +91,14 @@ JSON 里的路径一律是项目根相对路径。绝对路径只允许出现在
 - `references/failure-modes.md` — 常见错误与门禁如何发现。
 - `references/scripts-index.md` — 脚本表、确定性边界、已知限制。
 
+## 已知未实现
+
+- `state/*.cjs` 状态分析模块未实现；附录 A 将其标为可选窄子集，本 Skill 不提供状态模型保证。
+- `preview/tmp/flows/*.js`、`_sitemap.js` 的生成器未实现；`flow.js`、`sitemap.js` 只消费已有定义。
+- `render-scene.js` 不自动生成字段翻译 `roundtrip/<page>.json`；`mapping: true` 时必须由项目脚本或 Agent 写出并通过 `gate.js audit`。
+- Hoppscotch 类 monorepo 的完整 mock 渲染未跑通；现有试点是只读线上校准 + 冷冻快照，不能当作 S6 mock 证据。
+- 未实现的能力不会在门禁里假装通过：缺少对应产物时 `--final` 直接失败。
+
 ## 不在范围内
 
 本 Skill 只覆盖 PC/手机 H5 前端。LiteApp、原生渲染器和其他宿主形态不在范围内。

@@ -104,3 +104,63 @@ def test_packet_negative_guards(run_root: Path, skill_root: Path, tmp_path: Path
         proc = run([sys.executable, str(skill_root / "scripts/review_queue.py"),
                     "submit", str(path), "--root", str(run_root)], run_root)
         assert proc.returncode == 1, name
+
+
+def test_missing_plan_fails(run_root: Path) -> None:
+    (run_root / "preview/PLAN.md").unlink()
+    assert plan(run_root).returncode != 0
+
+
+def test_empty_font_samples_fail_audit(run_root: Path) -> None:
+    write_json(run_root / "preview/run/01-env.json", {
+        "playwrightOk": True, "buildFresh": True,
+        "allowedFonts": ["Noto Sans SC"],
+        "samples": [{"selector": "body", "fonts": []}],
+    })
+    assert audit_fails(run_root)
+
+
+def test_pending_review_fails_final(run_root: Path) -> None:
+    path = run_root / "preview/run/transition-review-ledger.json"
+    ledger = load_json(path)
+    ledger["entries"][0]["status"] = "pending"
+    write_json(path, ledger)
+    assert audit(run_root, "--final").returncode != 0
+
+
+def test_component_audit_failure_fails_final(run_root: Path) -> None:
+    write_json(run_root / "preview/run/component-layout-audit.json",
+               {"schemaVersion": 1, "ok": False, "issues": ["x"]})
+    assert audit(run_root, "--final").returncode != 0
+
+
+def test_reproduction_failure_fails_final(run_root: Path) -> None:
+    write_json(run_root / "preview/run/reproduction-gate.json",
+               {"schemaVersion": 1, "ok": False, "issues": ["x"]})
+    assert audit(run_root, "--final").returncode != 0
+
+
+def test_unknown_evidence_root_fails(run_root: Path) -> None:
+    path = run_root / "preview/run/sources/src/views/home.json"
+    data = load_json(path)
+    data["scenes"][0]["texts"][0]["from"] = "@backend/src/api.ts:1"
+    write_json(path, data)
+    assert audit_fails(run_root)
+
+
+def test_blocked_without_evidence_fails(run_root: Path) -> None:
+    path = run_root / "preview/run/sources/src/views/home.json"
+    data = load_json(path)
+    data["blocked"] = [{"reason": "拿不到文案"}]
+    write_json(path, data)
+    assert audit_fails(run_root)
+
+
+def test_journeys_directory_written(run_root: Path) -> None:
+    assert (run_root / "preview/run/journeys").is_dir()
+
+
+def test_style_deps_without_product_defect_fails(run_root: Path) -> None:
+    write_json(run_root / "preview/run/style-deps.json",
+               {"schemaVersion": 1, "ok": False, "missingCss": ["ant-design-vue"]})
+    assert audit(run_root, "--final").returncode != 0

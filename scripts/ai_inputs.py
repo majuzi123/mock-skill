@@ -81,6 +81,11 @@ def main() -> int:
 
     write_json(run / "evidence-cards.json", {"cards": cards})
     write_json(run / "journeys.json", {"goals": journeys})
+    journeys_dir = run / "journeys"
+    journeys_dir.mkdir(parents=True, exist_ok=True)
+    for index, journey in enumerate(journeys, start=1):
+        name = str(journey.get("goalId") or f"G{index}").replace("/", "_")
+        write_json(journeys_dir / f"{name}.json", journey)
     write_json(run / "coverage-report.json", coverage)
     lines = ["# AI review packet", "",
              f"- pages: {len(bundle['nodes'])}",

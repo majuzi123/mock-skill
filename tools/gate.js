@@ -38,6 +38,31 @@ function requireFile(root, rel) {
   return fs.existsSync(path.join(root, rel));
 }
 
+const PLAN_SECTIONS = ['范围与环境', '视口', '页面与预估', '缺失与阻塞', '需要人工确认', '工具链与启动'];
+
+function planIssues(root, scope) {
+  const file = path.join(root, 'preview/PLAN.md');
+  if (!fs.existsSync(file)) return ['PLAN.md 不存在'];
+  const text = readText(file);
+  const issues = PLAN_SECTIONS.filter((name) => !text.includes(name)).map((name) => `缺章节:${name}`);
+  for (const page of scope.pages || []) {
+    if (!text.includes(page)) issues.push(`缺页面:${page}`);
+  }
+  return issues;
+}
+
+function viewportIssues(scope) {
+  const legalDevice = ['pc', 'mobile', 'both'].includes(scope.device);
+  const viewports = scope.viewports || {};
+  const required = legalDevice ? (scope.device === 'both' ? ['pc', 'mobile'] : [scope.device]) : [];
+  const bad = required.filter((name) => {
+    const vp = viewports[name];
+    return !vp || !Number.isFinite(vp.width) || !Number.isFinite(vp.height) || !Number.isFinite(vp.dpr)
+      || vp.width <= 0 || vp.height <= 0 || vp.dpr <= 0;
+  });
+  return { legalDevice, bad };
+}
+
 function specFor(specs, page) {
   return specs.get(page) || null;
 }
@@ -111,6 +136,12 @@ function plan(root) {
     }
   }
   check(checks, 'scene-ids', badScene.length === 0, badScene.length ? `bad scene ids: ${badScene.slice(0, 10)}` : 'scene ids valid');
+
+  const vp = viewportIssues(scope);
+  check(checks, 'scope-viewports', vp.legalDevice && vp.bad.length === 0, `device=${scope.device} bad=${vp.bad}`);
+
+  const issues = planIssues(root, scope);
+  check(checks, 'plan-file', issues.length === 0, issues.slice(0, 10).join('; '));
 
   return checks;
 }
@@ -307,6 +338,17 @@ function audit(root, opts) {
   }
   check(checks, 'interaction-assert', assertFailures.length === 0, assertFailures.slice(0, 20).join('; '));
 
+  const roundtripFailures = [];
+  for (const page of scope.pages || []) {
+    const spec = specFor(specs, page);
+    if (!spec || spec.mapping !== true) continue;
+    const file = path.join(root, 'preview/run/roundtrip', `${page}.json`);
+    if (!fs.existsSync(file)) { roundtripFailures.push(`${page}:missing-file`); continue; }
+    const data = L.readJson(file);
+    if (data.ok !== true) roundtripFailures.push(`${page}:not-ok`);
+  }
+  check(checks, 'roundtrip', roundtripFailures.length === 0, roundtripFailures.slice(0, 20).join('; '));
+
   const provenance = [];
   for (const page of scope.pages || []) {
     const spec = specFor(specs, page);
@@ -326,7 +368,19 @@ function audit(root, opts) {
         for (const text of entry.texts || []) {
           const from = String(text.from || '');
           if (!from || from.includes('..')) { provenance.push(`${page}:${scene.id}:bad-from`); continue; }
-          if (/^(api:|@|https?:)/.test(from)) continue;
+          if (/^(api:|https?:)/.test(from)) continue;
+          if (from.startsWith('@')) {
+            const external = from.match(/^@([^/]+)\/(.+):(\d+)$/);
+            if (!external) { provenance.push(`${page}:${scene.id}:bad-location:${from}`); continue; }
+            const base = scope.evidenceRoots?.[external[1]];
+            if (!base) { provenance.push(`${page}:${scene.id}:unknown-evidence-root:${external[1]}`); continue; }
+            const file = path.join(base, external[2]);
+            if (!fs.existsSync(file) || !fs.statSync(file).isFile()) { provenance.push(`${page}:${scene.id}:missing-file:${from}`); continue; }
+            const lines = readText(file).split(/\r?\n/).length;
+            const line = Number(external[3]);
+            if (line < 1 || line > lines) provenance.push(`${page}:${scene.id}:line-out-of-range:${from}`);
+            continue;
+          }
           const match = from.match(/^(.*):(\d+)$/);
           if (!match) { provenance.push(`${page}:${scene.id}:bad-location:${from}`); continue; }
           const file = path.join(root, match[1]);
@@ -339,6 +393,18 @@ function audit(root, opts) {
     }
   }
   check(checks, 'provenance', provenance.length === 0, provenance.slice(0, 20).join('; '));
+
+  const blockedIssues = [];
+  for (const page of scope.pages || []) {
+    const file = path.join(root, 'preview/run/sources', `${page}.json`);
+    if (!fs.existsSync(file)) continue;
+    const data = L.readJson(file);
+    for (const item of data.blocked || []) {
+      if (!String(item.reason || '').trim()) blockedIssues.push(`${page}:missing-reason`);
+      if (!(item.evidence || []).length) blockedIssues.push(`${page}:missing-evidence`);
+    }
+  }
+  check(checks, 'provenance-blocked', blockedIssues.length === 0, blockedIssues.slice(0, 20).join('; '));
 
   const envFile = path.join(root, 'preview/run/01-env.json');
   let fontOk = false;
@@ -354,8 +420,9 @@ function audit(root, opts) {
         if (!accepted) bad.push(font);
       }
     }
-    fontOk = Boolean(env.playwrightOk) && samples.length > 0 && bad.length === 0;
-    fontDetail = `playwrightOk=${env.playwrightOk} samples=${samples.length} bad=${bad}`;
+    const withFonts = samples.filter((sample) => (sample.fonts || []).length > 0).length;
+    fontOk = Boolean(env.playwrightOk) && withFonts > 0 && bad.length === 0;
+    fontDetail = `playwrightOk=${env.playwrightOk} samples=${samples.length} withFonts=${withFonts} bad=${bad}`;
   }
   check(checks, 'font', fontOk, fontDetail);
 
@@ -413,6 +480,71 @@ function audit(root, opts) {
     if (scope.diagrams?.flow || scope.diagrams?.sitemap) {
       const sources = L.listFiles(path.join(root, 'preview/run/diagram-sources'), (f) => f.endsWith('.json'));
       check(checks, 'final-diagram-sources', sources.length > 0, `diagram sources=${sources.length}`);
+    }
+
+    const planProblems = planIssues(root, scope);
+    check(checks, 'final-plan', planProblems.length === 0, planProblems.slice(0, 10).join('; '));
+
+    const run = path.join(root, 'preview/run');
+    const packetsDir = path.join(run, 'transition-packets');
+    const resultsDir = path.join(run, 'transition-results');
+    const packetFiles = L.listFiles(packetsDir, (f) => f.endsWith('.json'));
+    const reviewIssues = [];
+    if (!requireFile(root, 'preview/run/interaction-bundle.json')) reviewIssues.push('interaction-bundle.json 缺失');
+    if (!packetFiles.length) reviewIssues.push('无 transition packets');
+
+    const ledgerFile = path.join(run, 'transition-review-ledger.json');
+    const ledger = fs.existsSync(ledgerFile) ? L.readJson(ledgerFile) : { entries: [] };
+    const entries = new Map((ledger.entries || []).map((item) => [item.transitionId, item]));
+    for (const packetFile of packetFiles) {
+      const packet = L.readJson(packetFile);
+      const tid = packet.transitionId;
+      if (!entries.has(tid)) reviewIssues.push(`${tid}:ledger 缺条目`);
+      const resultFile = path.join(resultsDir, `${tid}.json`);
+      if (!fs.existsSync(resultFile)) { reviewIssues.push(`${tid}:缺审查结果`); continue; }
+      const result = L.readJson(resultFile);
+      const expectedImages = (packet.imagesToInspect || []).slice().sort();
+      const actualImages = (result.imagesInspected || []).slice().sort();
+      if (L.canonical(expectedImages) !== L.canonical(actualImages)) reviewIssues.push(`${tid}:imagesInspected 不一致`);
+      const expectedRules = (packet.reviewRules || []).slice().sort();
+      const actualRules = (result.ruleResults || []).map((item) => item.ruleId).sort();
+      if (L.canonical(expectedRules) !== L.canonical(actualRules)) reviewIssues.push(`${tid}:规则覆盖不完整`);
+      if (!['pass', 'finding', 'insufficient-evidence', 'needs-runtime-check'].includes(result.verdict)) {
+        reviewIssues.push(`${tid}:verdict 非法`);
+      }
+      if (result.verdict === 'finding' && !(result.findings || []).length) reviewIssues.push(`${tid}:finding 为空`);
+    }
+    for (const entry of ledger.entries || []) {
+      if (entry.status === 'pending') reviewIssues.push(`${entry.transitionId}:未审查`);
+    }
+    check(checks, 'final-review-coverage', reviewIssues.length === 0, reviewIssues.slice(0, 20).join('; '));
+
+    for (const [id, file] of [
+      ['final-component-layout', 'preview/run/component-layout-audit.json'],
+      ['final-interaction-logic', 'preview/run/interaction-logic-audit.json'],
+      ['final-reproduction', 'preview/run/reproduction-gate.json'],
+    ]) {
+      const full = path.join(root, file);
+      if (!fs.existsSync(full)) { check(checks, id, false, `${file} 缺失`); continue; }
+      const data = L.readJson(full);
+      check(checks, id, data.ok === true, `ok=${data.ok}`);
+    }
+
+    const styleFile = path.join(root, 'preview/run/style-deps.json');
+    if (!fs.existsSync(styleFile)) {
+      check(checks, 'final-style-deps', false, 'style-deps.json 缺失');
+    } else {
+      const style = L.readJson(styleFile);
+      if (style.ok === true) {
+        check(checks, 'final-style-deps', true, 'ok=true');
+      } else {
+        const defectsFile = path.join(root, 'preview/run/productDefects.json');
+        const defects = fs.existsSync(defectsFile) ? L.readJson(defectsFile) : { defects: [] };
+        const text = L.canonical(defects);
+        const uncovered = (style.missingCss || []).filter((pkg) => !text.includes(pkg));
+        check(checks, 'final-style-deps', uncovered.length === 0,
+          uncovered.length ? `missingCss 未进入 productDefects: ${uncovered}` : '已登记 productDefects');
+      }
     }
   }
 
