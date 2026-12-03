@@ -30,10 +30,13 @@ from _lib import compute_page_keys, write_json  # noqa: E402
 SOURCE_EXTS = {".vue", ".js", ".ts", ".jsx", ".tsx"}
 ROUTER_DIRS = ("src/router", "src/routes")
 PAGE_DIRS = ("src/pages", "src/views")
-VUE_COND_RE = re.compile(r'\bv-(if|else-if|show)\s*=\s*["\'](.+?)["\']')
+# Attributes may be double- or single-quoted and may contain the other quote,
+# e.g. v-if="protocol === 'ws'". The old regex stopped at the inner quote.
+VUE_COND_RE = re.compile(r"""\bv-(if|else-if|show)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 VUE_ELSE_RE = re.compile(r"\bv-else\b")
-CLICK_RE = re.compile(r'@click(?:\.\w+)?\s*=\s*["\']([^"\']*)["\']')
-HREF_RE = re.compile(r':?href\s*=\s*["\']([^"\']+)["\']')
+CLICK_RE = re.compile(r"""@click(?:\.\w+)?\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+HREF_RE = re.compile(r""":?href\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+TEST_PATH_RE = re.compile(r"(^|/)(__tests__|__mocks__|tests?)/|\.(spec|test)\.")
 
 
 def iter_sources(root: Path, dirs: tuple[str, ...]) -> list[Path]:
@@ -101,12 +104,15 @@ def route_pages(root: Path) -> list[dict]:
                 current_path = None
     if not rows:
         for path in iter_sources(root, PAGE_DIRS):
-            page = rel(root, path).rsplit(".", 1)[0]
+            relpath = rel(root, path)
+            if TEST_PATH_RE.search(relpath):
+                continue
+            page = relpath.rsplit(".", 1)[0]
             rows.append({
-                "id": f"{rel(root, path)}:1:{page}",
+                "id": f"{relpath}:1:{page}",
                 "page": page,
                 "route": "",
-                "evidence": f"{rel(root, path)}:1",
+                "evidence": f"{relpath}:1",
             })
     dedup: dict[str, dict] = {}
     for row in rows:
@@ -126,7 +132,7 @@ def branch_rows(root: Path, page_of_file: dict[str, str]) -> list[dict]:
         for idx, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
             m = VUE_COND_RE.search(line)
             if m:
-                expr = m.group(2).strip()
+                expr = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
                 rows.append({"id": f"{relpath}:{idx}:{expr}", "page": page,
                              "file": relpath, "line": idx, "expr": expr})
                 continue
@@ -147,7 +153,7 @@ def click_rows(root: Path, page_of_file: dict[str, str]) -> list[dict]:
             continue
         for idx, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
             for m in CLICK_RE.finditer(line):
-                handler = m.group(1).strip()
+                handler = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
                 handler_name = re.split(r"[.(]", handler)[0] or "inline"
                 rows.append({
                     "id": f"{relpath}:{idx}:{handler_name}",
@@ -161,7 +167,7 @@ def click_rows(root: Path, page_of_file: dict[str, str]) -> list[dict]:
                     "targets": [],
                 })
             for m in HREF_RE.finditer(line):
-                target = m.group(1).strip()
+                target = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
                 if target.startswith(("http://", "https://", "//")):
                     kind = "external"
                 elif target.startswith("#") or target.startswith("/"):

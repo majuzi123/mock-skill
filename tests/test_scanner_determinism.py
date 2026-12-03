@@ -31,3 +31,24 @@ def test_inventory_ids_are_stable(tmp_path: Path) -> None:
     first = json.loads((root / "preview/run/02-inventory/branches.json").read_text(encoding="utf-8"))
     second = json.loads((root / "preview/run/02-inventory/branches.json").read_text(encoding="utf-8"))
     assert [b["id"] for b in first["branches"]] == [b["id"] for b in second["branches"]]
+
+
+def test_quoted_expressions_survive(tmp_path: Path) -> None:
+    root = tmp_path / "quoted"
+    (root / "src/pages").mkdir(parents=True)
+    (root / "src/pages/ws.vue").write_text(
+        '<template><div v-if="protocol === \'ws\'">ws</div>'
+        '<button @click="go(\'x\')">go</button></template>\n',
+        encoding="utf-8")
+    skill_scripts = Path(__file__).resolve().parents[1] / "scripts"
+    for mode, key in (("branches", "branches"), ("clickmap", "items")):
+        out = tmp_path / f"{mode}.json"
+        env = dict(os.environ, PROJECT_ROOT=str(root), JSON_OUT=str(out))
+        proc = subprocess.run([sys.executable, str(skill_scripts / "preview_scanner.py"), mode,
+                               "--root", str(root)], cwd=root, env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(out.read_text(encoding="utf-8"))
+        if mode == "branches":
+            assert any(row["expr"] == "protocol === 'ws'" for row in data[key])
+        else:
+            assert any(row.get("handler") == "go" for row in data[key])
