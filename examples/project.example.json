@@ -1,0 +1,19 @@
+{
+  "name": "my-project",
+  "root": "../path/to/project",
+  "base": "http://localhost:5173/#",
+  "login": {
+    "url": "http://localhost:5173/#/login",
+    "steps": [
+      { "fill": ["input[name=username]", "admin"] },
+      { "fill": ["input[name=password]", "123456"] },
+      { "click": "button[type=submit]" }
+    ],
+    "wait": 3000
+  },
+  "settle": 1200,
+  "pages": {
+    "/system/user": "src/views/system/user/index.vue",
+    "/system/role": "src/views/system/role/index.vue"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "vue3-element-admin",
+  "root": "../../testset/vue3-element-admin",
+  "base": "http://localhost:5315/#",
+  "login": {
+    "url": "http://localhost:5315/#/login",
+    "steps": [
+      {
+        "fill": [
+          ".login-card__captcha-input input",
+          "1234"
+        ]
+      },
+      {
+        "click": ".login-card__options .el-checkbox"
+      },
+      {
+        "click": ".login-card__submit"
+      }
+    ],
+    "wait": 4000
+  },
+  "settle": 2000,
+  "pages": {
+    "/system/user": "src/views/system/user/index.vue",
+    "/system/role": "src/views/system/role/index.vue",
+    "/system/dept": "src/views/system/dept/index.vue",
+    "/system/dict": "src/views/system/dict/index.vue",
+    "/system/notice": "src/views/system/notice/index.vue"
+  }
+}

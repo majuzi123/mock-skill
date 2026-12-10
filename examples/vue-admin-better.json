@@ -1,0 +1,20 @@
+{
+  "name": "vue-admin-better",
+  "root": "../../testset/_survey/vue-admin-better",
+  "base": "http://localhost:8090/#",
+  "login": {
+    "url": "http://localhost:8090/#/login",
+    "steps": [
+      { "click": ".login-btn" }
+    ],
+    "wait": 4000
+  },
+  "settle": 2000,
+  "pages": {
+    "/personnelManagement/userManagement": "src/views/personnelManagement/userManagement/index.vue",
+    "/personnelManagement/roleManagement": "src/views/personnelManagement/roleManagement/index.vue",
+    "/personnelManagement/menuManagement": "src/views/personnelManagement/menuManagement/index.vue",
+    "/vab/table": "src/views/vab/table/index.vue",
+    "/mall/goodsList": "src/views/mall/goodsList/index.vue"
+  }
+}

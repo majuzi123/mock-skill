@@ -1,0 +1,19 @@
+{
+  "name": "vben-v2",
+  "root": "../../testset/_survey/vben-v2",
+  "base": "http://127.0.0.1:5320/#",
+  "login": {
+    "url": "http://127.0.0.1:5320/#/login",
+    "steps": [
+      { "click": "button.ant-btn-primary.ant-btn-block" }
+    ],
+    "wait": 5000
+  },
+  "settle": 2500,
+  "pages": {
+    "/system/account": "src/views/demo/system/account/index.vue",
+    "/system/role": "src/views/demo/system/role/index.vue",
+    "/system/menu": "src/views/demo/system/menu/index.vue",
+    "/system/dept": "src/views/demo/system/dept/index.vue"
+  }
+}

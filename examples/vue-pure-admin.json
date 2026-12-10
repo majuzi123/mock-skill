@@ -1,0 +1,46 @@
+{
+  "name": "vue-pure-admin",
+  "root": "../../testset/vue-pure-admin",
+  "base": "http://localhost:5313/#",
+  "login": {
+    "url": "http://localhost:5313/#/login",
+    "wait": 500,
+    "steps": [
+      {
+        "cookie": [
+          {
+            "name": "authorized-token",
+            "value": "%7B%22accessToken%22%3A%22eyJhbGciOiJIUzUxMiJ9.admin%22%2C%22expires%22%3A4102416000000%2C%22refreshToken%22%3A%22eyJhbGciOiJIUzUxMiJ9.adminRefresh%22%7D"
+          },
+          {
+            "name": "multiple-tabs",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "storage": {
+          "user-info": {
+            "refreshToken": "eyJhbGciOiJIUzUxMiJ9.adminRefresh",
+            "expires": 4102416000000,
+            "avatar": "",
+            "username": "admin",
+            "nickname": "admin",
+            "roles": [
+              "admin"
+            ],
+            "permissions": [
+              "*:*:*"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "settle": 2000,
+  "pages": {
+    "/system/user/index": "src/views/system/user/index.vue",
+    "/system/role/index": "src/views/system/role/index.vue",
+    "/list/card": "src/views/list/card/index.vue"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "naive-ui-admin",
+  "root": "../../testset/_survey/naive-ui-admin",
+  "base": "http://localhost:8001",
+  "login": {
+    "url": "http://localhost:8001/login",
+    "steps": [
+      { "click": "button.n-button--primary-type.n-button--block" }
+    ],
+    "wait": 4000
+  },
+  "settle": 2000,
+  "pages": {
+    "/system/menu": "src/views/system/menu/menu.vue",
+    "/system/role": "src/views/system/role/role.vue",
+    "/list/basic-list": "src/views/list/basicList/index.vue",
+    "/form/basic-form": "src/views/form/basicForm/index.vue",
+    "/setting/account": "src/views/setting/account/account.vue"
+  }
+}

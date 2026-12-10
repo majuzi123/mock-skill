@@ -1,0 +1,12 @@
+{
+  "name": "vue-manage-system",
+  "root": "../../testset/vue-manage-system",
+  "base": "http://localhost:5312/#",
+  "jsonIsApi": true,
+  "login": { "url": "http://localhost:5312/#/login", "steps": [{ "storage": { "vuems_name": "admin" } }], "wait": 500 },
+  "pages": {
+    "/system-user": "src/views/system/user.vue",
+    "/system-role": "src/views/system/role.vue",
+    "/table-editor": "src/views/table/table-editor.vue"
+  }
+}

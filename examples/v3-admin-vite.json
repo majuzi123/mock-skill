@@ -1,0 +1,20 @@
+{
+  "name": "v3-admin-vite",
+  "root": "../../testset/_survey/v3-admin-vite",
+  "base": "http://127.0.0.1:5330/#",
+  "login": {
+    "url": "http://127.0.0.1:5330/#/login",
+    "steps": [
+      { "fill": ["input[placeholder='验证码']", "v3admin"] },
+      { "click": ".login-card button.el-button--primary" }
+    ],
+    "wait": 5000
+  },
+  "settle": 2500,
+  "pages": {
+    "/demo/element-plus": "src/pages/demo/element-plus/index.vue",
+    "/demo/vxe-table": "src/pages/demo/vxe-table/index.vue",
+    "/demo/composable-demo/use-fetch-select": "src/pages/demo/composable-demo/use-fetch-select.vue",
+    "/permission/button-level": "src/pages/demo/permission/button-level.vue"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "vue-element-admin",
+  "root": "../../testset/vue-element-admin",
+  "base": "http://localhost:5314/#",
+  "login": {
+    "url": "http://localhost:5314/#/login",
+    "steps": [
+      {
+        "click": ".login-container button"
+      }
+    ],
+    "wait": 3000
+  },
+  "pages": {
+    "/table/complex-table": "src/views/table/complex-table.vue",
+    "/example/list": "src/views/example/list.vue",
+    "/permission/role": "src/views/permission/role.vue"
+  }
+}

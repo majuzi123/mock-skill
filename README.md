@@ -124,6 +124,16 @@ python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/trial-report.md`
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/interaction-path-review.html`
 
+## 状态构造与验证流程（一条命令）
+
+`main.py` 把“录制 → 盘点 → 连接 → 固定清单 → 渲染 → LLM 补充 → 程序检查 → 规则走查”串成一条命令，直接在一个 Vue 项目上运行：
+
+```bash
+python3 main.py run --config examples/vue-manage-system.json --out out/vms
+```
+
+准备工作、项目配置的写法、两个 LLM 步骤怎么交接、输出目录的含义和已知限制，见 [PIPELINE.md](PIPELINE.md)。这条流程独立于上面的 S0–S9 编排，只共用其中的渲染、冻结和 20 条规则的审查脚本。
+
 ## 已知边界与未实现清单
 
 - `preview_scanner.py` 是起步器：`navgraph.json`、`fields.json` 默认空；变量跳转、helper 闭包、数据驱动点击需要项目专用扫描器。

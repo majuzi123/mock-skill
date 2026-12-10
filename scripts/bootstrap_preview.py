@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _lib import require_root  # noqa: E402
 
 TOOL_FILES = [
-    "gate.js", "shot.js", "render.js", "render-scene.js", "browser.js", "fonts.js",
+    "gate.js", "shot.js", "render.js", "render-scene.js", "freeze.js", "browser.js", "fonts.js",
     "normalize-snapshot.js", "embed-check.js", "flow.js", "sitemap.js", "load-specs.js", "_lib.js",
 ]
 SCAN_MODES = ["routes", "branches", "clickmap", "navgraph", "fields", "branch-eval"]
