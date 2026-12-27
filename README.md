@@ -143,17 +143,6 @@ python3 main.py run --config examples/vue-manage-system.json --page /system-user
 
 打开 `$OUT/SUMMARY.md` 查看汇总。模型走查、续跑、源码还原和七项目对照见 [PIPELINE.md](PIPELINE.md)，默认风险模式和各项关闭方式见 [RISK.md](RISK.md)。这条流程可独立于上面的 S0–S9 编排使用。
 
-## 已知边界与未实现清单
-
-- `preview_scanner.py` 是起步器：`navgraph.json`、`fields.json` 默认空；变量跳转、helper 闭包、数据驱动点击需要项目专用扫描器。
-- `state/*.cjs`（analyze/assist/cli/construct/core/cover/fixtures/gate/lineage/observe/partition/preserve/refine/run/runtime/verify）**未实现**。附录 A 本身也把它们标为可选、窄子集；本仓库不声称具备状态模型能力。源码来源链校验目前只由 `gate.js` 的 `provenance` 检查承担。
-- `preview/tmp/flows/*.js` 和 `_sitemap.js` 的**生成器未实现**。`tools/flow.js`、`tools/sitemap.js` 只消费人工或 Agent 写好的定义；没有定义时 `--final` 会失败。
-- `render-scene.js` 已实现 mock 拦截、状态注入、动作、断言、序列化、规范化、`assertions/<page>.json` 写回和主流场景溯源检查；**未实现**自动字段翻译往返（`roundtrip/<page>.json` 需要项目脚本或 Agent 生成）、纯 CSS `:hover` 计算样式写回、`shotViewport` 专用浮层滚动策略。
-- Hoppscotch 这类 monorepo 的**完整 mock 渲染未跑通**：需要安装依赖、配置环境、准备 GraphQL/REST 契约夹具；当前只做了只读线上校准和冷冻快照。
-- 真实站默认只读；写操作必须停下来等授权。
-- 标准化只能消除“每次跑不一样”，不能消除“每次都错得一样”；脚本仍需测试、样本对照和已知限制记录。
-- S9 的 MR 合入、发布、现网验收必须由人负责，不能全自动。
-
 ## 语言约定
 
 - 文档、规则、报告、产物字段说明以中文为主。
