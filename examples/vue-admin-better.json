@@ -5,7 +5,9 @@
   "login": {
     "url": "http://localhost:8090/#/login",
     "steps": [
-      { "click": ".login-btn" }
+      {
+        "click": ".login-btn"
+      }
     ],
     "wait": 4000
   },
@@ -16,5 +18,25 @@
     "/personnelManagement/menuManagement": "src/views/personnelManagement/menuManagement/index.vue",
     "/vab/table": "src/views/vab/table/index.vue",
     "/mall/goodsList": "src/views/mall/goodsList/index.vue"
-  }
+  },
+  "identities": [
+    {
+      "name": "editor",
+      "login": {
+        "url": "http://localhost:8090/#/login",
+        "steps": [
+          {
+            "fill": [
+              "input[placeholder='请输入用户名']",
+              "editor"
+            ]
+          },
+          {
+            "click": ".login-btn"
+          }
+        ],
+        "wait": 4000
+      }
+    }
+  ]
 }

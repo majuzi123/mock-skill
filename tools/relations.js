@@ -20,18 +20,51 @@
 const fs = require('fs');
 const path = require('path');
 
-const LEVEL = { 'no-reaction': 'medium', 'failure-looks-like-loading': 'high', 'failure-looks-like-empty': 'high', 'loading-looks-like-empty': 'medium', 'forbidden-looks-like-error': 'low' };
+const LEVEL = { 'no-reaction': 'medium', 'failure-looks-like-loading': 'high', 'failure-looks-like-empty': 'high', 'loading-looks-like-empty': 'medium', 'forbidden-looks-like-error': 'low', 'empty-access-not-found': 'medium' };
+
+function showsNotFound(state) {
+  const text = state?.text || '';
+  return (/\b404\b/.test(text) || /(?:\/|#)404(?:[?#/]|$)/.test(state?.finalUrl || '')) &&
+    /页面不存在|页面未找到|page not found/i.test(text) &&
+    !/暂无权限|无访问权限|没有权限|无可用菜单|权限不足|access denied|no permission/i.test(text);
+}
 
 // Reports written before the "key"/"mutation" fields existed: recover them from the candidate id.
 function situationOf(c) {
   if (c.hasActions) return null;
+  // "timeout": the request never returns and the time limit of the page has passed. Without such a limit nothing
+  // happened that the page could react to, and the candidate says nothing.
+  if (c.mutation === 'timeout') return c.timedOutAfter ? { key: c.key, sit: 'timeout' } : null;
   if (c.key && c.mutation && c.source === 'checklist') return { key: c.key, sit: c.mutation === 'body' ? 'empty' : c.mutation };
   const m = /^(pending|http500|http403|empty) (\S+ \S+)/.exec(c.id);
   return m && (c.source === 'checklist' || !c.source) ? { key: m[2], sit: m[1] } : null;
 }
 
+// Images can differ even when a pending and a completed empty list
+// show the same zero total. Keep both screenshots and qualify the claim.
+function sameZeroTotal(rep, pending, empty, key) {
+  const base = rep.states.find(s => s.id === 'baseline');
+  if (!rep.stable || !(base?.checks?.paginationTotal > 0) || base.checks.busy !== false ||
+      !(rep.seeds || []).some(x => x.key === key && x.status >= 200 && x.status < 300)) return false;
+  const start = base.finalUrl || rep.finalUrl;
+  const states = [pending,empty].map(x => rep.states.find(s => s.id === x.state));
+  return !!start && states.every((s,i) => {
+    const id = i ? empty.id : pending.id;
+    const trials = rep.candidates.filter(c => c.id === id);
+    const c = trials[0];
+    return s && trials.length === 1 && c.source === 'checklist' && c.key === key &&
+      (i ? c.kind === 'empty' && c.mutation === 'body' : c.mutation === 'pending') &&
+      !c.hasActions && !c.actionErrors?.length && !c.skippedActions?.length &&
+      (c.outcome === 'new:' + s.id || c.outcome === 'merged:' + s.id) &&
+      s.finalUrl === start && s.hash && s.hash === states[0].hash && s.treeHash && s.treeHash === states[0].treeHash &&
+      s.checks?.paginationTotal === 0 && s.checks.busy === false && s.checks.tableRows === 0 &&
+      !s.actionErrors?.length && !s.messages?.length && !s.toasts?.length && !s.errors?.length;
+  });
+}
+
 function check(rep) {
   const stateOf = new Map();
+  const notFound = new Set(rep.states.filter(showsNotFound).map(s => s.id));
   for (const s of rep.states) for (const f of s.from) stateOf.set(f, s.id);
   const byKey = new Map();
   for (const c of rep.candidates || []) {
@@ -44,7 +77,7 @@ function check(rep) {
   for (const [key, list] of byKey) {
     const of = (sit) => list.filter((x) => x.sit === sit && x.state);
     const pending = of('pending')[0]; const empties = of('empty');
-    const failures = [...of('http500'), ...of('http403')];
+    const failures = [...of('http500'), ...of('http403'), ...of('timeout')];
     // the endpoint feeds something visible when at least one situation changes the page
     const visible = list.some((x) => x.state && x.state !== 'baseline');
     const add = (relation, items, state, note) => findings.push({ relation, level: relation === 'no-reaction' && !visible ? 'low' : LEVEL[relation], endpoint: key, situations: items.map((x) => x.sit), candidates: items.map((x) => x.id), state, endpointVisible: visible, note });
@@ -58,12 +91,75 @@ function check(rep) {
     }
     for (const e of empties) {
       if (e.state === 'baseline') continue;
+      if (!notFound.has('baseline') && notFound.has(e.state) &&
+          /^empty \S+ \S+/.test(e.id) && /(?:[./_-](?:menus?|routes?|permissions?|authorities|roles))\b/i.test(e.id)) {
+        add('empty-access-not-found', [e], e.state, '菜单、路由或权限数据成功返回空列表，页面却显示 404 页面不存在。');
+      }
       const hit = rest.filter((x) => x.state === e.state);
       if (hit.length) { add('failure-looks-like-empty', hit, e.state, `Same page as the empty list (${e.id}).`); hit.forEach((x) => explained.add(x.id)); }
       if (pending && pending.state === e.state) add('loading-looks-like-empty', [pending], e.state, `Same page as the empty list (${e.id}).`);
     }
+    if (pending && pending.state !== 'baseline' && !empties.some(e => e.state === pending.state)) {
+      const match = empties.find(e => e.state !== 'baseline' && sameZeroTotal(rep,pending,e,key));
+      if (match) {
+        add('loading-looks-like-empty', [pending], pending.state,
+          '正常页分页总数大于零。请求等待中和返回空列表时分页均显示零条，未检测到加载指示或提示。两次页面文字和结构相同，截图有差异。');
+        Object.assign(findings.at(-1), {comparedState:match.state, comparedCandidate:match.id});
+      }
+    }
     const e500 = of('http500')[0]; const e403 = of('http403')[0];
     if (e500 && e403 && e500.state === e403.state && !explained.has(e500.id) && !explained.has(e403.id)) add('forbidden-looks-like-error', [e403], e403.state, 'Same page as the server error.');
+  }
+  const impacts = require('./task-impact').interruption(rep, stateOf, showsNotFound);
+  for (const impact of impacts) {
+    // An identical loading state already explains the same candidate.
+    if (impact.relation === 'failed-list-still-loading') {
+      const existing = findings.find(f=>f.endpoint===impact.endpoint && f.relation==='failure-looks-like-loading' &&
+        impact.observations.some(o => o.state === f.state && f.candidates.includes(o.candidate)));
+      if (existing) {
+        existing.note += ' ' + impact.note;
+        existing.observations = impact.observations;
+        existing.loadingObservation = impact.note;
+        continue;
+      }
+    }
+    if (impact.relation.startsWith('server-error-to-')) {
+      const other = findings.findIndex(f => f.endpoint === impact.endpoint &&
+        f.state === impact.state && f.relation === 'forbidden-looks-like-error');
+      if (other !== -1) {
+        const [same] = findings.splice(other,1);
+        impact.note += ' HTTP 403 时页面表现相同。';
+        impact.candidates.push(...same.candidates);
+        impact.situations.push(...same.situations);
+        for (const candidate of same.candidates) impact.observations.push({candidate, state:same.state});
+      }
+    }
+    findings.push(impact);
+  }
+  const pairs = require('./commit-evidence').pairs(rep.candidates || []);
+  for (const c of rep.candidates || []) {
+    const pair = pairs.get(c.id);
+    if (c.loadingAfterResponseMs >= 1500 && stateOf.has(c.id) && !c.hasActions && c.key &&
+        ['body','http500','http403'].includes(c.mutation) &&
+        !findings.some(f => (f.relation === 'failure-looks-like-loading' && f.candidates.includes(c.id)) ||
+          f.observations?.some(o => o.candidate === c.id))) {
+      findings.push({ relation:'loading-after-response', level:'medium', state:stateOf.get(c.id),
+        endpoint:c.key, candidates:[c.id], endpointVisible:true, situations:[c.mutation],
+        note:'接口已返回且网络空闲，仍连续观察到加载指示至少 ' + c.loadingAfterResponseMs +
+          ' 毫秒（页面时钟）。需确认是否能够自行恢复。' });
+    }
+    if (pair && c.id === pair.failureId && pair.http500.successMessage && stateOf.has(c.id)) {
+      findings.push({ relation: 'success-on-write-error', level:'high', state:stateOf.get(c.id),
+        endpoint:pair.endpoint, candidates:[c.id], control:pair.controlId, endpointVisible:true,
+        situations:['mock-success','http500'], note:'同一提交操作在模拟成功和写请求返回 HTTP 500 后均出现成功文案。需核对提示对应的操作。' });
+    }
+    if (c.requestActivity) {
+      const current = rep.states.find(s => s.id === stateOf.get(c.id));
+      const loop = require('./request-activity').finding(c, current, rep.states.find(s => s.id === 'baseline'));
+      if (loop) findings.push(loop);
+    }
+    const item = require('./commit-evidence').finding(c);
+    if (item && stateOf.has(c.id)) findings.push({ ...item, state: stateOf.get(c.id) });
   }
   return findings;
 }

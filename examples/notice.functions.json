@@ -1,0 +1,324 @@
+{
+  "/system/notice": {
+    "list": "GET /api/v1/notices",
+    "items": "data.list",
+    "total": "data.total",
+    "id": "id",
+    "responses": {
+      "success": {
+        "status": 200,
+        "body": {
+          "code": "00000",
+          "data": null,
+          "msg": "一切ok"
+        }
+      },
+      "failure": {
+        "status": 500,
+        "body": {
+          "msg": "请求失败"
+        }
+      },
+      "pending": {
+        "pending": true
+      }
+    },
+    "operations": {
+      "publish": {
+        "initial": {
+          "publishStatus": 0
+        },
+        "effects": {
+          "publishStatus": 1
+        },
+        "successChecks": [
+          {
+            "message": "发布成功"
+          }
+        ],
+        "failureChecks": [
+          {
+            "message": "请求失败"
+          }
+        ],
+        "afterRefresh": [
+          {
+            "selector": ".el-table__body tr:first-child",
+            "visible": true
+          },
+          {
+            "selector": ".el-table__body tr:first-child button:has-text('撤回')",
+            "visible": true
+          }
+        ]
+      },
+      "revoke": {
+        "initial": {
+          "publishStatus": 1
+        },
+        "effects": {
+          "publishStatus": -1
+        },
+        "successChecks": [
+          {
+            "message": "撤回成功"
+          }
+        ],
+        "failureChecks": [
+          {
+            "message": "请求失败"
+          }
+        ],
+        "afterRefresh": [
+          {
+            "selector": ".el-table__body tr:first-child button:has-text('发布')",
+            "visible": true
+          }
+        ]
+      },
+      "update": {
+        "initial": {
+          "publishStatus": 0
+        },
+        "respond": [
+          {
+            "endpoint": "GET /api/v1/users/options",
+            "body": {
+              "code": "00000",
+              "data": []
+            }
+          },
+          {
+            "endpoint": "GET /api/v1/notices/{}/form",
+            "required": true,
+            "body": {
+              "code": "00000",
+              "data": {
+                "id": "1",
+                "title": "原始标题",
+                "type": 1,
+                "content": "正文",
+                "targetType": 1
+              }
+            }
+          }
+        ],
+        "cancelChecks": [
+          {
+            "selector": ".el-dialog:has(input[placeholder='通知标题'])",
+            "visible": false
+          }
+        ],
+        "openChecks": [
+          {
+            "selector": ".el-dialog:has(input[placeholder='通知标题']) input[placeholder='通知标题']",
+            "value": "原始标题"
+          }
+        ],
+        "beforeCancel": [
+          {
+            "fill": [
+              ".el-dialog input[placeholder='通知标题']",
+              "取消的标题"
+            ]
+          }
+        ],
+        "submitInput": [
+          {
+            "fill": [
+              ".el-dialog input[placeholder='通知标题']",
+              "编辑测试公告"
+            ]
+          }
+        ],
+        "effects": {
+          "title": "编辑测试公告"
+        },
+        "successChecks": [
+          {
+            "message": "修改成功"
+          }
+        ],
+        "failureChecks": [
+          {
+            "message": "请求失败"
+          },
+          {
+            "selector": ".el-dialog input[placeholder='通知标题']",
+            "value": "编辑测试公告"
+          }
+        ],
+        "afterRefresh": [
+          {
+            "selector": ".el-table__body tr:first-child:has-text('编辑测试公告')",
+            "visible": true
+          }
+        ]
+      },
+      "create": {
+        "initial": {
+          "publishStatus": 0
+        },
+        "respond": [
+          {
+            "endpoint": "GET /api/v1/users/options",
+            "body": {
+              "code": "00000",
+              "data": []
+            }
+          }
+        ],
+        "cancelChecks": [
+          {
+            "selector": ".el-dialog:has(input[placeholder='通知标题'])",
+            "visible": false
+          }
+        ],
+        "openChecks": [
+          {
+            "selector": ".el-dialog:has(input[placeholder='通知标题']) input[placeholder='通知标题']",
+            "value": ""
+          }
+        ],
+        "beforeCancel": [
+          {
+            "fill": [
+              ".el-dialog input[placeholder='通知标题']",
+              "取消的标题"
+            ]
+          }
+        ],
+        "submitInput": [
+          {
+            "fill": [
+              ".el-dialog input[placeholder='通知标题']",
+              "新增测试公告"
+            ]
+          },
+          {
+            "click": ".el-dialog .el-form-item:has-text('通知类型') .el-select"
+          },
+          {
+            "click": ".el-select-dropdown__item:has-text('系统升级')"
+          },
+          {
+            "fill": [
+              ".el-dialog [contenteditable='true']",
+              "测试正文"
+            ]
+          }
+        ],
+        "effects": {
+          "title": "新增测试公告",
+          "id": "test-created"
+        },
+        "successChecks": [
+          {
+            "message": "新增成功"
+          }
+        ],
+        "failureChecks": [
+          {
+            "message": "请求失败"
+          },
+          {
+            "selector": ".el-dialog input[placeholder='通知标题']",
+            "value": "新增测试公告"
+          }
+        ],
+        "afterRefresh": [
+          {
+            "selector": ".el-table__body tr:first-child:has-text('新增测试公告')",
+            "visible": true
+          }
+        ]
+      },
+      "delete": {
+        "initial": {
+          "publishStatus": 0
+        },
+        "input": [
+          {
+            "click": ".el-message-box__btns .el-button--primary"
+          }
+        ],
+        "remove": true,
+        "successChecks": [
+          {
+            "message": "删除成功"
+          }
+        ],
+        "failureChecks": [
+          {
+            "message": "请求失败"
+          }
+        ],
+        "afterRefresh": [
+          {
+            "selector": ".el-table__body tr",
+            "visible": false
+          },
+          {
+            "selector": ".el-table__empty-block",
+            "visible": true
+          }
+        ]
+      },
+      "query": {
+        "steps": {
+          "success": {
+            "actions": [
+              "entry"
+            ],
+            "checks": [
+              {
+                "request": "GET /api/v1/notices"
+              },
+              {
+                "selector": ".el-table__body tr:first-child td:nth-child(3) .cell",
+                "recordField": "title"
+              }
+            ]
+          }
+        }
+      },
+      "preview": {
+        "steps": {
+          "success": {
+            "actions": [
+              "entry"
+            ],
+            "respond": [
+              {
+                "endpoint": "GET /api/v1/notices/{}/preview",
+                "required": true,
+                "recordKey": "data",
+                "body": {
+                  "code": "00000"
+                }
+              }
+            ],
+            "checks": [
+              {
+                "request": "GET /api/v1/notices/{}/preview"
+              },
+              {
+                "selector": ".el-dialog:visible .el-descriptions__content >> nth=0",
+                "recordField": "title"
+              },
+              {
+                "selector": ".el-dialog:visible .el-descriptions__content .el-tag",
+                "recordField": "publishStatus",
+                "labels": {
+                  "1": "已发布",
+                  "0": "未发布",
+                  "-1": "已撤回"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

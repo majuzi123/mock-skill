@@ -72,6 +72,8 @@ function scanMessages(file, code, startLine, units, nextId) {
 function main() {
   const root = path.resolve(arg('root'));
   const apply = !!arg('apply');
+  const verify = !!arg('verify-marked');
+  if (apply && verify) throw Error('Cannot verify and rewrite source marks in one pass');
   const units = []; const selections = []; const tabs = [];
   // Elements with a click handler get a mark of their own (data-uxb="bN"), so that a click can be aimed at exactly
   // this element: a button without text can be clicked, and two buttons with the same text are not confused.
@@ -80,10 +82,12 @@ function main() {
   const nextId = () => `u${(n += 1)}`;
   let touched = 0;
   for (const file of listVue(root, 'src')) {
-    const source = fs.readFileSync(path.join(root, file), 'utf8');
+    let source = fs.readFileSync(path.join(root, file), 'utf8');
+    const original = source;
+    if (!apply && (verify || arg('read-marked'))) source = source.replace(/ data-(?:u|uxb)="[^"]*"/g, '');
     if (source.includes('data-u="') || source.includes('data-uxb="')) { console.error(`already instrumented: ${file} (restore it first)`); process.exit(2); }
     let sfc;
-    try { sfc = parse(source, { filename: file }).descriptor; } catch (e) { continue; }
+    try { sfc = parse(source, { filename: file }).descriptor; } catch (e) { if (verify && original !== source) throw e; continue; }
     const inserts = [];
     if (sfc.template && sfc.template.ast) {
       const mark = (node, id, attr = 'data-u') => {
@@ -95,6 +99,7 @@ function main() {
         inserts.push({ at: off + node.tag.length + 1, id, attr });
         return 1;
       };
+      const byNode = new WeakMap();
       const visit = (node, ctx) => {
         if (node.type !== 1) return;
         const dir = (name) => (node.props || []).find((p) => p.type === 7 && p.name === name);
@@ -112,7 +117,11 @@ function main() {
         const onClick = (node.props || []).find((p) => p.type === 7 && p.name === 'on' && p.arg && p.arg.content === 'click');
         if (onClick && !NO_DOM.has(tag)) {
           const id = `b${(nb += 1)}`;
-          if (mark(node, id, 'data-uxb')) buttons.push({ id, file, line: node.loc.start.line, tag: node.tag, tip: ctx.tip || '', selection: false });
+          if (mark(node, id, 'data-uxb')) {
+            const item = { id, file, line: node.loc.start.line, tag: node.tag, tip: ctx.tip || '', selection: false };
+            buttons.push(item);
+            byNode.set(node,item);
+          }
         }
         // a tooltip around an icon button is its only name
         const tipAttr = /tooltip/.test(tag) ? (node.props || []).find((p) => p.type === 6 && ['content', 'title'].includes(p.name) && p.value) : null;
@@ -135,11 +144,12 @@ function main() {
         const loops = !!dir('for') || (node.props || []).some((p) => (p.type === 7 && p.name === 'slot' && p.exp) || (p.type === 6 && p.name === 'slot-scope'));
         if (loops) inner = { ...inner, perRow: true };
         for (const ch of node.children || []) visit(ch, inner);
+        if (tag==='el-dropdown') require('./menu-entry').menuEntry(node,byNode);
       };
       for (const ch of sfc.template.ast.children) visit(ch, { parent: null, perRow: false });
     }
     for (const s of [sfc.script, sfc.scriptSetup]) if (s) scanMessages(file, s.content, source.slice(0, s.loc.start.offset).split('\n').length, units, nextId); // counted from the offset: the reported line is one too high in some files
-    if (apply && inserts.length) {
+    if (verify || (apply && inserts.length)) {
       let out = source;
       // 同一个元素可能同时属于几项内容（例如外层是 <template v-if>，自己又带 v-else）：编号写在同一个属性里，用空格隔开
       const byAt = new Map();
@@ -147,8 +157,11 @@ function main() {
       const attrsAt = new Map();
       for (const ins of inserts) { const m = attrsAt.get(ins.at) || {}; (m[ins.attr || 'data-u'] = m[ins.attr || 'data-u'] || []).push(ins.id); attrsAt.set(ins.at, m); }
       for (const [at, m] of [...attrsAt].sort((a, b) => b[0] - a[0])) out = out.slice(0, at) + Object.entries(m).map(([attr, ids]) => ` ${attr}="${ids.join(' ')}"`).join('') + out.slice(at);
-      fs.writeFileSync(path.join(root, file), out);
-      touched += 1;
+      if (verify && original !== out) throw Error('Source marks differ from current inventory: ' + file);
+      if (apply) {
+        fs.writeFileSync(path.join(root, file), out);
+        touched += 1;
+      }
     }
   }
   // 页面文件之外的 ts/js 里弹出的提示（请求封装、组合函数）
@@ -163,7 +176,7 @@ function main() {
   scanJs('src');
   const out = arg('out');
   fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
-  fs.writeFileSync(out, JSON.stringify({ root: path.basename(root), instrumented: apply, units, buttons, selections, tabs }, null, 1) + '\n');
+  fs.writeFileSync(out, JSON.stringify({ root: path.basename(root), instrumented: apply || verify, units, buttons, selections, tabs }, null, 1) + '\n');
   const by = {};
   for (const u of units) by[u.kind] = (by[u.kind] || 0) + 1;
   console.log(`${path.basename(root)}: ${units.length} units ${JSON.stringify(by)}; unobservable=${units.filter((u) => u.observable === 'none').length}; files written=${touched}`);

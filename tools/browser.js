@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+require('./project-temp');
+
 const fs = require('fs');
 const path = require('path');
 

@@ -142,3 +142,209 @@ def test_style_dependency_detection(run_root: Path, skill_root: Path) -> None:
     proc = run([sys.executable, str(skill_root / "scripts/check_style_deps.py"),
                 "--root", str(run_root), "--strict"], run_root)
     assert proc.returncode == 0, proc.stdout
+
+
+def test_batch_grouping_validation_and_resume(tmp_path, skill_root):
+    folder = tmp_path / "preview/run"
+    packets = []
+    for i, page in enumerate(["home", "other", "home", "home"]):
+        tid = f"TR-{i}"
+        packet = dict(transitionId=tid, transition={"pageId": page}, reviewRules=["UX-05"],
+                      imagesToInspect=[f"pages/{page}--正常态.png", f"pages/{i}.png"])
+        write_json(folder / "transition-packets" / f"{tid}.json", packet)
+        packets.append(packet)
+    ledger = folder / "transition-review-ledger.json"
+    write_json(ledger, {"entries": [dict(transitionId=p["transitionId"], status="pending") for p in packets]})
+
+    def queue(*args):
+        return run([sys.executable, str(skill_root / "scripts/review_queue.py"), *args,
+                    "--root", str(tmp_path), "--size", "2"], tmp_path)
+
+    first = json.loads(queue("next-batch").stdout)
+    assert first["packets"] == [packets[0], packets[2]]
+    assert len(first["imagesToInspect"]) == 3
+    draft = tmp_path / "result.json"
+    good = [make_result(packets[0], "finding", True), make_result(packets[2])]
+    for bad in [good[:1], good[:1] * 2, good[:1] + [make_result(packets[1])],
+                [good[0], dict(good[1], imagesInspected=good[0]["imagesInspected"])],
+                [good[0], dict(good[1], ruleResults=[])]]:
+        write_json(draft, bad)
+        assert queue("submit-batch", str(draft)).returncode != 0
+        assert not (folder / "transition-results").exists()
+        assert not (folder / "ai-findings.json").exists()
+        assert all(e["status"] == "pending" for e in load_json(ledger)["entries"])
+    write_json(draft, good)
+    assert queue("submit-batch", str(draft)).returncode == 0
+    assert queue("submit-batch", str(draft)).returncode != 0
+    assert load_json(folder / "coverage-report.json")["transitionCoverage"]["reviewed"] == 2
+    assert len(load_json(folder / "ai-findings.json")["findings"]) == 1
+    for i in (1, 3):
+        assert json.loads(queue("next-batch").stdout)["packets"] == [packets[i]]
+        write_json(draft, [make_result(packets[i])])
+        assert queue("submit-batch", str(draft)).returncode == 0
+    assert not queue("next-batch").stdout
+
+
+def test_reviewers_side_by_side_get_separate_pages_and_lose_no_result(tmp_path, skill_root):
+    folder = tmp_path / "preview/run"
+    packets = []
+    for i, page in enumerate(["home", "other", "home", "third", "other"]):
+        tid = f"TR-{i}"
+        packet = dict(transitionId=tid, transition={"pageId": page}, reviewRules=["UX-05"],
+                      imagesToInspect=[f"pages/{page}--正常态.png", f"pages/{i}.png"])
+        write_json(folder / "transition-packets" / f"{tid}.json", packet)
+        packets.append(packet)
+    ledger = folder / "transition-review-ledger.json"
+    write_json(ledger, {"entries": [dict(transitionId=p["transitionId"], status="pending") for p in packets]})
+    script = [sys.executable, str(skill_root / "scripts/review_queue.py")]
+    tail = ["--root", str(tmp_path), "--size", "4"]
+
+    served = {}
+    for shard in ("0/2", "1/2"):
+        out = run([*script, "next-batch", "--shard", shard, *tail], tmp_path).stdout
+        served[shard] = [p["transitionId"] for p in json.loads(out)["packets"]]
+    assert served == {"0/2": ["TR-0", "TR-2"], "1/2": ["TR-1", "TR-4"]}
+    # a batch of another reviewer is refused; both reviewers submitting at the same moment keep both results
+    other = tmp_path / "other.json"
+    write_json(other, [make_result(packets[1]), make_result(packets[4])])
+    assert run([*script, "submit-batch", str(other), "--shard", "0/2", *tail], tmp_path).returncode != 0
+    mine = tmp_path / "mine.json"
+    write_json(mine, [make_result(packets[0], "finding", True), make_result(packets[2])])
+    import subprocess
+    both = [subprocess.Popen([*script, "submit-batch", str(f), "--shard", s, *tail], cwd=tmp_path) for f, s in ((mine, "0/2"), (other, "1/2"))]
+    assert [p.wait() for p in both] == [0, 0]
+    status = {e["transitionId"]: e["status"] for e in load_json(ledger)["entries"]}
+    assert status == {"TR-0": "finding", "TR-1": "pass", "TR-2": "pass", "TR-3": "pending", "TR-4": "pass"}
+    assert len(load_json(folder / "ai-findings.json")["findings"]) == 1
+    # the third page belongs to the first reviewer; without a shard everything left is served
+    assert json.loads(run([*script, "next-batch", "--shard", "0/2", *tail], tmp_path).stdout)["packets"] == [packets[3]]
+    assert not run([*script, "next-batch", "--shard", "1/2", *tail], tmp_path).stdout
+    assert json.loads(run([*script, "next-batch", *tail], tmp_path).stdout)["packets"] == [packets[3]]
+
+
+def test_only_the_rules_that_are_not_satisfied_need_an_answer(tmp_path, skill_root):
+    sys.path.insert(0, str(skill_root / "scripts"))
+    from review_queue import validate
+    packet = dict(transitionId="TR-1", transition={"pageId": "home"}, reviewRules=["UX-05", "UX-06"],
+                  imagesToInspect=["pages/home--正常态.png"])
+    full = make_result(dict(packet, reviewRules=["UX-05"]), "finding", True)
+    assert validate(packet, full) == ["ruleResults must contain exactly the reviewRules"]
+    assert validate(packet, full, findings_only=True) == []
+    assert validate(packet, dict(full, ruleResults=[], findings=[], verdict="pass"), findings_only=True) == []
+    # a satisfied rule is left out, a rule is named once, and only rules of the packet are named
+    for extra in ({"ruleId": "UX-06", "status": "pass", "observation": "fine"},
+                  dict(full["ruleResults"][0]),
+                  {"ruleId": "UX-99", "status": "finding", "observation": "x"}):
+        assert validate(packet, dict(full, ruleResults=full["ruleResults"] + [extra]), findings_only=True)
+
+
+def test_grouping_keeps_independent_defects_and_raw_evidence(tmp_path, skill_root):
+    folder = tmp_path / "preview/run"
+    ledger = folder / "transition-review-ledger.json"
+    ids = ["TR-01", "TR-02"]
+    write_json(ledger, {"entries": [dict(transitionId=t, status="pending") for t in ids]})
+    batch = []
+    for tid in ids:
+        packet = dict(transitionId=tid, transition={"pageId": "home"}, reviewRules=["UX-05", "UX-08"],
+                      imagesToInspect=["pages/home--正常态.png", f"pages/{tid}.png"])
+        write_json(folder / "transition-packets" / f"{tid}.json", packet)
+        result = make_result(packet, "finding", True)
+        primary = result["findings"][0]
+        primary["issueKey"] = "empty-user-redirect"
+        result["ruleResults"][1]["status"] = "finding"
+        result["findings"].extend([
+            dict(primary, ruleId="UX-08", title="误导文案", confidence="candidate",
+                 severity="critical", evidence=[packet["imagesToInspect"][1]]),
+            dict(primary, title="独立问题", issueKey="password-visible"),
+        ])
+        batch.append(result)
+
+    path = tmp_path / "observations.json"
+    command = [sys.executable, str(skill_root / "scripts/review_queue.py"), "submit-batch", str(path),
+               "--root", str(tmp_path), "--require-issue-key"]
+    batch[-1]["findings"][-1]["issueKey"] = " "
+    write_json(path, batch)
+    assert run(command, tmp_path).returncode == 1
+    assert not (folder / "ai-findings.json").exists()
+    batch[-1]["findings"][-1]["issueKey"] = "password-visible"
+    write_json(path, batch)
+    assert run(command, tmp_path).returncode == 0
+    saved = load_json(folder / "ai-findings.json")["findings"]
+    assert len(saved) == 4
+    for tid, result in zip(ids, batch):
+        a, b = [f for f in saved if f["transitionId"] == tid]
+        assert a["observationCount"] == 2 and a["ruleIds"] == ["UX-05", "UX-08"]
+        assert a["confidence"] == "candidate" and a["severity"] == "critical"
+        assert a["evidence"][-1] == f"pages/{tid}.png"
+        assert b["issueKey"] == "password-visible"
+        assert load_json(folder / "transition-results" / f"{tid}.json") == result
+        assert next(e for e in load_json(ledger)["entries"] if e["transitionId"] == tid)["findings"] == [a["id"], b["id"]]
+
+
+def test_duplicate_rule_observations_preserve_separate_findings(tmp_path, skill_root):
+    folder = tmp_path / "preview/run"
+    ledger = folder / "transition-review-ledger.json"
+    ids = ["TR-01", "TR-02"]
+    write_json(ledger, {"entries": [dict(transitionId=t, status="pending") for t in ids]})
+    batch = []
+    for tid in ids:
+        images = ["pages/home--正常态.png", f"pages/{tid}.png"]
+        packet = dict(transitionId=tid, transition={"pageId": "home"}, reviewRules=["UX-05"],
+                      imagesToInspect=images)
+        write_json(folder / "transition-packets" / f"{tid}.json", packet)
+        result = make_result(packet, "finding", True)
+        first = result["ruleResults"][0]
+        first.update(issueKey="toolbar", evidence=images[:1])
+        result["ruleResults"].append(dict(first, issueKey="header", observation=f"{tid} 表头被截断",
+                                          evidence=images))
+        finding = result["findings"][0]
+        finding["issueKey"] = "toolbar"
+        result["findings"].append(dict(finding, issueKey="header", title="表头被截断", evidence=images[1:]))
+        batch.append(result)
+
+    path = tmp_path / "batch.json"
+    command = [sys.executable, str(skill_root / "scripts/review_queue.py"), "submit-batch", str(path),
+               "--root", str(tmp_path), "--findings-only", "--require-issue-key"]
+    # One invalid finding still rejects the entire batch, even when all duplicate rows are repairable.
+    refs = batch[1]["findings"][1].pop("evidence")
+    write_json(path, batch)
+    assert run(command, tmp_path).returncode == 1
+    assert all(e["status"] == "pending" for e in load_json(ledger)["entries"])
+    assert not (folder / "ai-findings.json").exists()
+    assert not (folder / "transition-results/TR-01.json").exists()
+
+    batch[1]["findings"][1]["evidence"] = refs
+    write_json(path, batch)
+    assert run(command, tmp_path).returncode == 0
+    assert load_json(path) == batch
+    for tid, original in zip(ids, batch):
+        saved = load_json(folder / "transition-results" / f"{tid}.json")
+        merged, = saved["ruleResults"]
+        assert merged["mergedObservations"] == original["ruleResults"]
+        assert merged["observation"] == "\n".join(r["observation"] for r in original["ruleResults"])
+        assert merged["evidence"] == original["imagesInspected"]
+        assert "issueKey" not in merged
+        assert saved["findings"] == original["findings"]
+        assert submit(tmp_path, skill_root, tmp_path, original) == 0
+        assert load_json(folder / "transition-results" / f"{tid}.json") == saved
+    assert [f["issueKey"] for f in load_json(folder / "ai-findings.json")["findings"]] == [
+        "toolbar", "header", "toolbar", "header"]
+
+
+def test_rule_normalization_never_masks_invalid_or_conflicting_rows():
+    from scripts.review_queue import normalize_rule_results, validate
+
+    packet = dict(transitionId="TR-1", reviewRules=["UX-05"], imagesToInspect=["pages/home--正常态.png"])
+    result = make_result(packet, "finding", True)
+    first, = result["ruleResults"]
+    for invalid in [dict(first, status="pass"), dict(first, status="needs-runtime-check"),
+                    dict(first, observation=" "), dict(first, evidence="bad")]:
+        raw = dict(result, ruleResults=[first, invalid])
+        assert validate(packet, normalize_rule_results(raw), findings_only=True)
+    unknown = dict(first, ruleId="UX-99")
+    assert validate(packet, normalize_rule_results(dict(result, ruleResults=[first, unknown, unknown])),
+                    findings_only=True)
+    normalized = normalize_rule_results(dict(result, ruleResults=[first, first]))
+    assert normalize_rule_results(normalized) == normalized
+    assert normalized["ruleResults"][0]["observation"] == first["observation"]
+    assert validate(dict(packet, reviewRules=["UX-05", "UX-06"]), normalized)

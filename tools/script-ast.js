@@ -100,7 +100,7 @@ function refsOf(file, text) {
   walk(ast); return out;
 }
 
-function analyse(file, text) {
+function analyse(file, text, inspectFunction) {
   const mod = { file, parsed: false, fns: new Map(), byName: new Map(), methods: new Map(), reexportAll: [], tops: [], imports: new Map(), computed: new Map(), computedAt: new Map(), models: new Map(), constants: new Map(), importedNames: new Map(), members: new Map(), refs: refsOf(file, text) };
   for (const { ast, code, offset } of astsOf(file, text)) {
     mod.parsed = true;
@@ -423,6 +423,7 @@ function analyse(file, text) {
       const e = effectsIn(null, fn.path, null);
       fn.assigned = e.assigned; fn.writes = e.writes; fn.paramWrites = e.paramWrites; fn.calls = e.calls; fn.emits = e.emits; fn.opaque = e.opaque; fn.why = e.why;
       try { const g = regionsOf(fn.path); fn.regions = g.regions; fn.sites = g.sites; } catch (err) { fn.regions = []; fn.sites = []; mod.errors = (mod.errors || 0) + 1; }
+      if (inspectFunction) inspectFunction(fn);
       fn.params = fn.path.node.params.length;
       // the names a component's setup() declares are visible to its template
       if (fn.name === 'setup' && fn.method) { const sp = fn.path; mod.tops.push((name) => (sp.scope.getBinding(name) ? classify(name, sp.scope) : null)); }
@@ -481,10 +482,10 @@ function analyse(file, text) {
 
 // ---- a project: files, imports between them -------------------------------------------------------------------
 
-function createProject(root) {
+function createProject(root, inspectFunction) {
   const mods = new Map();
   const moduleOf = (file) => {
-    if (!mods.has(file)) { let text = null; try { text = fs.readFileSync(path.join(root, file), 'utf8').replace(MARK, ''); } catch (e) { text = null; } const m = text === null ? null : analyse(file, text); if (m) m.text = text; mods.set(file, m); }
+    if (!mods.has(file)) { let text = null; try { text = fs.readFileSync(path.join(root, file), 'utf8').replace(MARK, ''); } catch (e) { text = null; } const m = text === null ? null : analyse(file, text, inspectFunction); if (m) m.text = text; mods.set(file, m); }
     return mods.get(file);
   };
   // the file of the project an import stands for, as { file, base (the same without extension and without /index) };

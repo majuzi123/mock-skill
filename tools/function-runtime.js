@@ -1,0 +1,533 @@
+'use strict';
+
+// Keep request history per scenario, independently of final-state image deduplication.
+const path = require('path');
+const { isDeepStrictEqual } = require('node:util');
+const { submitEdit } = require('./edit-form');
+
+function matches(endpoint, key) {
+  // "GET ./mock/user.json" is a relative request for a static file
+  const [verb, url] = endpoint.replace(/ \.\//, ' /').split(' ');
+  const [method, actual] = key.split(' ');
+  if (!url || verb !== method || !url.startsWith('/')) return false;
+  const parts = url.split('/').filter(Boolean);
+  const suffix = actual.split('/').filter(Boolean).slice(-parts.length);
+  return parts.length === suffix.length && parts.every((s, i) => /^\{[^}]*\}$/.test(s) || s === suffix[i]);
+}
+
+// Evaluated in Chromium. Compare visible error lines with the successful query so
+// unrelated static text such as "错误日志" does not count as failure feedback.
+function feedbackInPage() {
+  const alerts = document.querySelectorAll('[role="alert"],[aria-live],.el-message,.el-notification,.ant-message-notice,.ant-notification-notice,.t-message,.vxe-modal--content');
+  const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+  const lines = document.body.innerText.split(/\n/).map((v) => v.trim()).filter((v) =>
+    /失败|错误|异常|出错|重试|超时|无法加载|未能|error|failed|retry|try again|timed? out|unavailable/i.test(v));
+  return [...new Set([...lines, ...[...alerts].filter(visible).map((el) => el.innerText.trim()).filter(Boolean)])];
+}
+
+function resultBusyInPage() {
+  const busy = '.el-loading-mask,.ant-spin-spinning,.vxe-grid.is--loading,.t-loading__parent .t-loading,[aria-busy=true]';
+  return [...document.querySelectorAll(busy)].some((el) => el.getClientRects().length &&
+    getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).opacity !== '0');
+}
+
+async function clickGuard(page, action) {
+  const selector = action.click.replaceAll(':not([disabled]):not(.is-disabled):not([aria-disabled="true"])', '');
+  const button = page.locator(selector + ' >> visible=true');
+  if (await button.count() !== 1) return;
+  return button.evaluate((el) => {
+    if (el.matches(':disabled,[aria-disabled=true],.is-disabled')) return 'disabled';
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (hit?.closest('.el-loading-mask,.ant-spin-spinning,.vxe-grid.is--loading,[aria-busy=true]') && !el.contains(hit))
+      return 'loading-mask';
+    return null;
+  });
+}
+
+function replay(scenario, seeds) {
+  let step = -1;
+  let previousFeedback = [];
+  let initiallyBusy, failureWindow;
+  const requests = [];
+  const tracked = new WeakMap();
+  const completed = new Map();
+  const writes = new Map();
+  let clock, confirmation, refresh;
+  const finished = (req) => {
+    const ev = tracked.get(req);
+    if (ev) {
+      ev.finishedAtStep = step;
+      completed.set(ev, clock());
+    }
+  };
+  const blocked = [];
+  const checkpoints = [];
+  const edits = new Map();
+  const { fixture, steps } = scenario;
+  const counts = new Map();
+  const held = new Map();
+  const serialized = new Map();
+  const saved = new Map();
+  const fieldChecks = steps.flatMap((s) => (s.checks || []).filter((c) => c.bodyFields || c.queryFields));
+  // Keep submitted values out of persisted traces. Only check the requested fields.
+  const verified = new WeakMap();
+  let listBody;
+  let record, rows, envelope, payloadKey, wrapKey;
+  if (fixture) {
+    const list = [...seeds].filter(([key]) => matches(fixture.list, key));
+    if (list.length !== 1) throw Error('expected exactly one recorded list: ' + fixture.list);
+    listBody = structuredClone(list[0][1].json);
+    const read = (obj, field) => field ? field.split('.').reduce((o, k) => o?.[k], obj) : obj;
+    // A path traced through a bare axios call starts at its response object: {data: body}.
+    const bare = (p) => (p || '').replace(/^data\.?/, '');
+    if (fixture.inferred && /^data(\.|$)/.test(fixture.items || '') && !Array.isArray(read(listBody, fixture.items)) && Array.isArray(read(listBody, bare(fixture.items)))) {
+      Object.assign(fixture, { items: bare(fixture.items), total: fixture.total && bare(fixture.total) });
+    }
+    let payload = listBody;
+    if (fixture.inferred && !Array.isArray(read(payload, fixture.items))) {
+      // A composable often unwraps {code, data} or {result} before assigning list.
+      const keys = Object.keys(listBody || {}).filter((k) => Array.isArray(read(listBody[k], fixture.items)));
+      if (keys.length !== 1) throw Error('ambiguous or missing collection: ' + fixture.list);
+      [payloadKey] = keys;
+      payload = listBody[payloadKey];
+      envelope = Object.fromEntries(Object.entries(listBody).filter(([k, v]) =>
+        k !== payloadKey && /^(code|status|success|msg|message)$/i.test(k) && typeof v !== 'object'));
+    }
+    const status = (body, skip) => Object.fromEntries(Object.entries(body).filter(([k, v]) =>
+      k !== skip && /^(code|status|success|msg|message)$/i.test(k) && typeof v !== 'object'));
+    if (fixture.inferred && !payloadKey && fixture.items && listBody && !Array.isArray(listBody)) {
+      // The recorded list is {code, data: ...}. Other replies of the same API keep that wrapper.
+      wrapKey = fixture.items.split('.')[0];
+      envelope = status(listBody, wrapKey);
+    }
+    rows = read(payload, fixture.items);
+    if (!Array.isArray(rows) || !rows.length) throw Error('no fixture row at ' + fixture.items);
+    // Isolate one record so that a different row cannot satisfy this object's assertion.
+    const canEdit = (row) => {
+      if (row == null || (!fixture.queryOnly && row[fixture.id || 'id'] == null)) return false;
+      const staged = { ...row, ...fixture.initial };
+      return [...(fixture.guards || []), fixture.rowWhere].filter(Boolean).every((g) => Object.hasOwn(staged, g.field) &&
+        (staged[g.field] === g.value) === g.equals);
+    };
+    const eligible = rows.filter(canEdit);
+    let selected = eligible[0];
+    if (!selected) throw Error('no recorded row with id satisfies entry guards');
+    if (fixture.targetField) {
+      const field = fixture.targetField;
+      selected = eligible.at(-1);
+      const first = rows.find((row) => row?.[fixture.id || 'id'] != null &&
+        String(row[fixture.id || 'id']) !== String(selected[fixture.id || 'id']) && row[field] !== selected[field]);
+      if (first) rows.splice(0, rows.length, first, selected);
+      else if (rows.length === 1 && Array.isArray(selected.children)) {
+        const parent = selected;
+        selected = parent.children.find((r) => canEdit(r) && r[field] !== parent[field] &&
+          String(r[fixture.id || 'id']) !== String(parent[fixture.id || 'id']));
+      } else selected = null;
+      if (typeof selected?.[field] !== 'string' || !selected[field].trim()) throw Error('need two distinguishable recorded rows');
+    } else rows.splice(0, rows.length, selected);
+    record = Object.assign(selected, fixture.initial);
+    if (!fixture.queryOnly && record[fixture.id || 'id'] == null) throw Error('missing object id');
+    setTotal(rows.length);
+  }
+  function setTotal(n) {
+    if (fixture.total) {
+      const fields = fixture.total.split('.');
+      const key = fields.pop();
+      const target = fields.reduce((o, k) => o?.[k], payloadKey ? listBody[payloadKey] : listBody);
+      if (target && (!fixture.inferred || Object.hasOwn(target, key))) target[key] = n;
+    }
+  }
+  const wrap = (data) => (payloadKey || wrapKey ? { ...envelope, [payloadKey || wrapKey]: data } : data);
+  const bind = (ep) => record ? ep.replace(/\{[^}]*\}/g, () => encodeURIComponent(record[fixture.id || 'id'])) : ep;
+  const blockedCall = (ev, message) => {
+    blocked.push({ ...ev, message });
+    return { abort: true };
+  };
+  function answer(key, body, query, recordedFailure = false) {
+    const ev = { key, step };
+    requests.push(ev);
+    const subset = (obj, expected) => !expected || Object.entries(expected).every(([k, v]) =>
+      obj != null && Object.hasOwn(obj, k) && JSON.stringify(obj[k]) === JSON.stringify(v));
+    verified.set(ev, fieldChecks.filter((check) => subset(body, check.bodyFields) && subset(query, check.queryFields)));
+    const spec = steps[step];
+    const rule = spec?.respond?.find((x) => matches(bind(x.endpoint), key) ||
+      (x.verifyTarget && fixture?.targetField && matches(x.endpoint, key)));
+    if (rule) {
+      const n = counts.get(rule) || 0;
+      counts.set(rule, n + 1);
+      const reply = rule.sequence ? rule.sequence[n] : rule;
+      if (!reply) return blockedCall(ev, 'sequence exhausted');
+      Object.assign(ev, { via: 'mock', occurrence: n + 1, status: reply.pending ? 'pending' : reply.abort ? 'abort' : reply.status || 200 });
+      if (scenario.editRecovery && (step === 1 || step === 2)) {
+        const [first, corrected] = [steps[1], steps[2]].map((s) => s.checks.find((c) => c.bodyFields));
+        if (matches(bind(first.request), key)) {
+          ev.draft = verified.get(ev).includes(first) ? 'A' : verified.get(ev).includes(corrected) ? 'B' : 'other';
+          // Only the extra send after an observed correction can be judged here.
+          // A missing field on the first write still blocks the scenario.
+          if (step === 2 && reply.copyFields && body && typeof body === 'object' &&
+              reply.copyFields.some((field) => !Object.hasOwn(body, field)) &&
+              requests.some((prev) => prev.step === step && prev.draft === 'B' && prev.key === key)) {
+            ev.draft = 'missing';
+            ev.status = 400;
+            ev.indexedKeys = Object.keys(body).length > 0 && Object.keys(body).every((k) => /^\d+$/.test(k));
+            return { status: 400, body: { code: 400, msg: '提交字段缺失' } };
+          }
+        }
+      }
+      if (/^(POST|PUT|PATCH|DELETE) /.test(key) && !fixture?.queryOnly && body && typeof body === 'object') {
+        // Keep payloads only in memory for equality checks within a single step.
+        const prior = writes.get(key) || [];
+        const payload = { query, body };
+        if (prior.length) ev.sameBody = prior.some((v) => isDeepStrictEqual(v, payload));
+        if (!ev.sameBody) prior.push(payload);
+        writes.set(key, prior);
+      }
+      if (rule.verifyTarget) ev.targetMatches = matches(bind(rule.endpoint), key);
+      if (reply.payload === 'search-result') {
+        const field = Object.keys(reply.marker)[0];
+        if (!record || typeof record[field] !== 'string') return blockedCall(ev, 'no text field for query result');
+        // Snapshot before a later query mutates the same fixture, including for a held response.
+        if (reply.emptyResult) {
+          const old = rows.splice(0);
+          setTotal(0);
+          const body = structuredClone(listBody);
+          rows.push(...old);
+          setTotal(rows.length);
+          return { ...reply, body };
+        }
+        const original = record[field];
+        record[field] = reply.marker[field];
+        const body = structuredClone(listBody);
+        record[field] = original;
+        return { ...reply, body };
+      }
+      if (ev.status >= 200 && ev.status < 300) {
+        if (reply.saveAs) {
+          if (body === undefined) return blockedCall(ev, 'missing JSON body for saveAs');
+          saved.set(reply.saveAs, structuredClone(body));
+        }
+        if (reply.copyFields) {
+          if (!record || !body || !reply.copyFields.every((k) => Object.hasOwn(body, k))) {
+            return blockedCall(ev, 'missing submitted field for row replay');
+          }
+          if (reply.insertId) {
+            const id = fixture.id || 'id';
+            if (String(record[id]) === reply.insertId) return blockedCall(ev, 'new ID conflicts with seed');
+            // The isolated list shows only the newly created object after the write.
+            record = { [id]: reply.insertId };
+            if (scenario.writeProbe === 'create-ok' || scenario.writeRetry === 'create-retry') {
+              for (const k of reply.optionalFields || []) {
+                if (k !== id && !['__proto__', 'prototype', 'constructor'].includes(k) && Object.hasOwn(body, k) &&
+                    typeof body[k] === 'string') record[k] = body[k];
+              }
+            }
+            rows.splice(0, rows.length, record);
+            setTotal(1);
+          }
+          for (const k of reply.copyFields) {
+            if (refresh && !reply.insertId && typeof record[k] === 'string' && typeof body[k] === 'string' &&
+                record[k].trim() && body[k].trim() && body[k] !== record[k]) {
+              refresh.push([record[k].trim(), body[k].trim()]);
+            }
+            record[k] = body[k];
+          }
+        }
+      }
+      if (record && reply.effects && ev.status >= 200 && ev.status < 300) Object.assign(record, reply.effects);
+      if (record && reply.remove && ev.status >= 200 && ev.status < 300) {
+        rows.splice(0);
+        setTotal(0);
+      }
+      if (fixture?.inferred && reply.payload) {
+        if (reply.payload === 'record-option') {
+          const value = record?.[reply.field];
+          const items = ['number', 'string', 'boolean'].includes(typeof value) ? [{ value, label: String(value) }] : [];
+          ev.via = 'inferred-record-option';
+          return { ...reply, body: wrap(items) };
+        }
+        if (reply.payload === 'saved' && !saved.has(reply.readFrom)) return blockedCall(ev, 'no successful prior write');
+        const data = reply.payload === 'row' ? { ...record } : reply.payload === 'empty-list' ? [] :
+          reply.payload === 'saved' ? saved.get(reply.readFrom) : null;
+        return { ...reply, body: wrap(data) };
+      }
+      if (reply.recordKey && record) {
+        return { ...reply, body: { ...reply.body, [reply.recordKey]: { ...record } } };
+      }
+      return reply;
+    }
+    if (fixture && matches(fixture.list, key)) {
+      ev.via = 'fixture';
+      ev.status = 200;
+      return { body: listBody };
+    }
+    if (seeds.has(key)) {
+      ev.via = 'seed';
+      ev.status = seeds.get(key).status;
+      return { seed: true };
+    }
+    if (fixture?.inferred && fixture.idLists?.some((ep) => matches(bind(ep), key))) {
+      ev.via = 'inferred-empty-ids';
+      ev.status = 200;
+      return { body: wrap([]) };
+    }
+    if (recordedFailure && key.startsWith('GET ')) {
+      Object.assign(ev, { via: 'recorded-failure', status: 'abort' });
+      return { abort: true };
+    }
+    return blockedCall(ev, 'unmatched request');
+  }
+
+  async function checkpoint(page, index, dir, shot, state, storeImage, timing) {
+    timing?.phase('assertions');
+    const retryBlocked = failureWindow?.retryBlocked && index === 2;
+    const s = retryBlocked ? { ...steps[index], checks: [] } : steps[index];
+    const checks = retryBlocked ? [{ check: { retryAvailable: true }, actual: failureWindow.retryBlocked,
+      expected: 'clickable', ok: false }] : [];
+    if (scenario.editRecovery && index === 2) {
+      const malformed = requests.filter((r) => r.step === index && r.draft === 'missing').length;
+      checks.push({ check: { missingEditField: s.checks[0].request }, actual: malformed, expected: 0, ok: !malformed });
+    }
+    // All visibility checks refer to the same frame. Share one transition window,
+    // even if both the expected value and the old value are wrong.
+    const visibility = new Map();
+    await Promise.all(s.checks.filter((c) => typeof c.visible === 'boolean' && c.selector).map(async (c) => {
+      const loc = page.locator(c.selector).first();
+      let visible = await loc.isVisible();
+      for (let i = 0; visible !== c.visible && i < 6; i++) {
+        await page.waitForTimeout(250);
+        visible = await loc.isVisible();
+      }
+      visibility.set(c, visible);
+    }));
+    for (const check of s.checks) {
+      let actual, expected;
+      if (check.request) {
+        if (check.count === 1 && requests.some((e) => e.step === index && e.targetMatches === false)) {
+          checks.push({ check: { target: check.request }, expected: true, actual: false, ok: false });
+        }
+        const sent = requests.filter((e) => e.step === index && matches(bind(check.request), e.key)
+          && (!check.status || check.status === e.status));
+        const matchesFields = (e) => !(check.bodyFields || check.queryFields) || verified.get(e).includes(check);
+        if (failureWindow && s.checks.some((c) => c.staleWithoutFeedback) && check.status === 500) {
+          // The first request proves setup. Subsequent sends, before any new user
+          // action, are separate observations. Store only the match bits, not bodies.
+          const matched = sent.map(matchesFields);
+          failureWindow.matched = matched;
+          checks.push({ check, actual: matched[0] ? 1 : 0, expected: 1,
+            ok: matched[0] === true && matched.length === failureWindow.attempts && failureWindow.quiet });
+          if (matched.length > 1 && matched[0]) {
+            checks.push({ check: { repeatedSearchFields: check.request }, actual: matched.slice(1),
+              expected: 'same query as the first request', ok: matched.every(Boolean) });
+          }
+          continue;
+        }
+        actual = sent.filter(matchesFields).length;
+        expected = check.count ?? 1;
+      } else if (check.staleWithoutFeedback) {
+        const retained = await page.locator(check.staleWithoutFeedback).first().isVisible();
+        const fresh = (await page.evaluate(feedbackInPage)).filter((line) => !previousFeedback.includes(line));
+        const notices = await page.evaluate((i) => (window.__functionMessages || []).some((m) => m.step === i), index);
+        actual = { retained, feedback: notices || fresh.length > 0 };
+        checks.push({ check, actual, expected: 'clear stale rows or show feedback', ok: !retained || actual.feedback });
+        if (!initiallyBusy && failureWindow) {
+          checks.push({ check: { loadingAfterFailure: true }, actual: failureWindow.busy, expected: false,
+            ok: !failureWindow.busy });
+        }
+        continue;
+      } else if (check.message) {
+        actual = await page.evaluate(({ i, msg }) => window.__functionMessages?.some((e) => e.step === i && e.text.includes(msg)) || false,
+          { i: index, msg: check.message });
+        expected = check.present ?? true;
+      } else {
+        const loc = page.locator(check.selector).first();
+        if (check.inputRecordField) {
+          expected = record?.[check.inputRecordField];
+          if (typeof expected !== 'string' || !expected || expected === 'UX-edit-731' ||
+              (scenario.editRecovery && expected === 'UX-edit-732')) throw Error('missing distinct text in source row');
+          actual = await loc.inputValue({ timeout: 1500 });
+        } else if (check.recordField) {
+          if (!record || !Object.hasOwn(record, check.recordField)) throw Error('unknown record field: ' + check.recordField);
+          const value = record[check.recordField];
+          expected = String(check.labels?.[value] ?? value);
+          actual = (await loc.innerText({ timeout: 1500 })).trim();
+        } else if (check.notValue !== undefined) {
+          actual = await loc.inputValue({ timeout: 1500 });
+          checks.push({ check, expected: { notValue: check.notValue }, actual, ok: actual !== check.notValue });
+          continue;
+        } else if (check.value !== undefined) {
+          actual = await loc.inputValue({ timeout: 1500 });
+          expected = check.value;
+        } else {
+          actual = visibility.get(check);
+          expected = check.visible;
+        }
+      }
+      checks.push({ check, expected, actual, ok: actual === expected });
+    }
+    timing?.phase('stepImage');
+    let image = shot + '-step-' + (index + 1) + '.png';
+    const png = await page.screenshot({ path: storeImage ? undefined : path.join(dir, image), fullPage: true, animations: 'disabled', caret: 'hide' });
+    const stored = storeImage?.(image, png);
+    if (stored) image = stored.image;
+    timing?.phase('uxSnapshot');
+    const { messages, ux } = await page.evaluate(({ i, input }) => ({
+      messages: (window.__functionMessages || []).filter((x) => x.step === i),
+      ux: window.__functionUX?.finish(input),
+    }), { i: index, input: { cancel: s.outcome === 'cancel', open: s.outcome === 'open', refresh } });
+    if (ux) {
+      const events = requests.filter((e) => e.step === index && e.via === 'mock');
+      const settled = events.length && events.every((e) => e.finishedAtStep === index && completed.has(e));
+      ux.settled = !!settled;
+      ux.quietMs = settled ? Math.max(0, clock() - Math.max(...events.map((e) => completed.get(e)))) : 0;
+      if (confirmation) ux.beforeWait = confirmation;
+    }
+    const edit = edits.get(index);
+    if (edit?.outcome === 'clicked' && !requests.some((r) => r.step === index && /^(PUT|POST|PATCH) /.test(r.key) && r.via === 'mock')) {
+      edit.validationBlocked = !!await page.locator('[role="dialog"]:visible :is(.el-form-item.is-error, .ant-form-item-has-error, [aria-invalid="true"], :invalid):visible').count();
+    }
+    checkpoints.push({ ...state, ...(ux && { ux }), ...(edit && { edit }), function: s.function, outcome: s.outcome, objectId: record?.[fixture.id || 'id'], image, ...(stored && {imageSha256:stored.digest}), messages, checks });
+    return png;
+  }
+  return {
+    answer, checkpoint,
+    observe(page, now) {
+      clock = now;
+      page.on('requestfinished', finished);
+      page.on('requestfailed', (req) => {
+        if (tracked.get(req)?.status === 'abort') finished(req);
+      });
+    },
+    track(req) { tracked.set(req, requests.at(-1)); },
+    async confirmUX(page, i, wait) {
+      if (scenario.editRecovery && i === 2 && requests.some((r) => r.step === i && r.draft === 'missing')) {
+        await wait(3500);
+      }
+      // Do not delay a planned retry or disturb the ordering of held responses.
+      if ((i !== steps.length - 1 && !(scenario.writeRetry && i === 1)) || failureWindow || held.size) return;
+      const events = requests.filter((e) => e.step === i && e.via === 'mock');
+      if (!events.length || !events.every((e) => e.finishedAtStep === i)) return;
+      const failed = events.some((e) => e.status === 'abort' || e.status >= 400);
+      const first = await page.evaluate((index) => {
+        const ui = window.__functionUX?.sample();
+        if (ui) ui.notified = window.__functionMessages.some((m) => m.step === index);
+        return ui;
+      }, i);
+      if (first && (first.loading || (failed && (first.disabled || !(first.inline || first.notified))))) {
+        confirmation = first;
+        await wait(2000);
+      }
+    },
+    async rowEntry(page, action) {
+      const text = record[fixture.targetField];
+      const row = page.locator('tr:visible, [role="row"]:visible, li:visible, .aside-list__item:visible')
+        .filter({ has: page.getByText(text, { exact: true }) }).filter({ has: page.locator(action.click) });
+      if (await row.count() !== 1) throw Error('cannot uniquely identify the intended row');
+      let button = row.locator(action.click + ' >> visible=true');
+      if (!await button.count() && action.or) button = row.locator(action.or + ' >> visible=true');
+      await button.click({ timeout: 2500 });
+    },
+    async editSubmit(page, options, settle) {
+      edits.set(step, await submitEdit(page, options, settle));
+    },
+    hold(name, deliver) {
+      const event = requests.at(-1);
+      if (held.has(name)) {
+        blockedCall(event, 'duplicate held request: ' + name);
+        return;
+      }
+      held.set(name, { event, deliver, status: event.status });
+      Object.assign(event, { hold: name, status: 'held' });
+    },
+    async resumeSearch(page, settle) {
+      if (!held.has('first-search') || step !== 1 || !fixture?.queryOnly) return false;
+      const sent = () => requests.some((e) => e.step === step && matches(fixture.list, e.key));
+      if (sent()) return false;
+      // An enabled form may queue or ignore a second search while a request is pending.
+      await this.release('first-search');
+      await settle();
+      await settle();
+      const retry = !sent();
+      serialized.set('first-search', retry ? 'retry-after-completion' : 'queued');
+      return retry;
+    },
+    noteSubmitGuard(guard) {
+      edits.set(step, { outcome: 'guarded', guard });
+    },
+    async waitForFailure(page, advanceBy) {
+      // Poll in page time. Require a quiet interval after the last automatic
+      // retry before a user retry can start. Bound long or endless retry loops.
+      const attempts = () => requests.filter((r) => r.step === step && r.status === 500 &&
+        matches(fixture.list, r.key)).length;
+      let count = attempts(), quiet = 0, busy = false;
+      for (let elapsed = 500; elapsed <= 12000; elapsed += 500) {
+        await advanceBy(500);
+        const current = attempts();
+        quiet = current === count ? quiet + 500 : 0;
+        count = current;
+        if (elapsed < 4500) continue;
+        const active = await page.evaluate(resultBusyInPage);
+        if ((elapsed >= 5500 && quiet >= 2000) || elapsed === 12000) {
+          failureWindow = { attempts: count, elapsed, quiet: quiet >= 2000, busy: active && busy };
+          return;
+        }
+        busy = active;
+      }
+    },
+    async retryBlocked(page, action, settle) {
+      if (!failureWindow || !failureWindow.quiet || step !== 2 || !fixture?.queryOnly) return false;
+      const guard = await clickGuard(page, action);
+      if (!guard) return false;
+      await settle();
+      if (await clickGuard(page, action) !== guard) return false;
+      failureWindow.retryBlocked = guard;
+      return true;
+    },
+    async pendingSubmitGuard(page, action) {
+      if (!action.optional || !action.click || steps[step]?.outcome !== 'pending' ||
+          (!scenario.repeatTransition && edits.get(step - 1)?.outcome !== 'clicked') ||
+          !requests.some((r) => r.step === step - 1 && r.status === 'pending')) return;
+      return clickGuard(page, action);
+    },
+    async beforeSearch(page, action, settle) {
+      if (!held.has('first-search') || step !== 1 || !fixture?.queryOnly) return;
+      const guard = await clickGuard(page, action);
+      if (!guard) return;
+      // The user cannot issue B yet. Verify that they can do so once A finishes.
+      await this.release('first-search');
+      serialized.set('first-search', guard);
+      await settle();
+    },
+    async release(name) {
+      if (serialized.has(name)) return;
+      const item = held.get(name);
+      if (!item) throw Error('read was not intercepted: ' + name);
+      await item.deliver();
+      Object.assign(item.event, { status: item.status, deliveredAtStep: step });
+      held.delete(name);
+    },
+    async begin(page, i) {
+      step = i;
+      if (steps[i].checks?.some((c) => c.staleWithoutFeedback)) {
+        previousFeedback = await page.evaluate(feedbackInPage);
+        initiallyBusy = await page.evaluate(resultBusyInPage);
+      }
+      writes.clear();
+      confirmation = null;
+      const replies = steps[i].respond || [];
+      refresh = replies.some((r) => (r.sequence || [r]).some((v) => v.copyFields)) ? [] : null;
+      const failure = replies.some((r) => (r.sequence || [r]).some((v) => v.abort || v.status >= 400));
+      await page.evaluate(({ index, options }) => {
+        window.__functionStep = index;
+        window.__functionUX?.begin(options);
+      }, { index: i, options: { failure, refresh: !!refresh, write: failure || steps[i].outcome === 'cancel' } });
+    },
+    trace() {
+      const unused = steps.flatMap((s, i) => s.respond.filter((r) => r.required && !counts.has(r) && !(i === 2 && failureWindow?.retryBlocked)).map((r) => ({ step: i, endpoint: r.endpoint })));
+      for (const name of held.keys()) unused.push({ hold: name });
+      return { requests, blocked, unused, checkpoints, ...(failureWindow && { failureWindow }), ...(serialized.size && { searchGuard: serialized.get('first-search') }), objectId: record?.[fixture.id || 'id'] };
+    },
+  };
+}
+
+module.exports = { replay, matches };

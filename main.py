@@ -5,7 +5,7 @@
     python3 main.py status  --out <dir>
     python3 main.py restore --config project.json
 
-The pipeline has seven steps (plus the recording that feeds them). Each step calls the tools in
+The pipeline explores one page at a time, including functional scenarios. Each step calls the tools in
 tools/ in a fixed order and writes its results under <dir>. A finished step is skipped on the next
 `run`, so the pipeline can be stopped and continued. See PIPELINE.md for the full description.
 """
@@ -13,6 +13,7 @@ tools/ in a fixed order and writes its results under <dir>. A finished step is s
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -20,9 +21,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from scripts.project_temp import configure_temp
 
 SKILL = Path(__file__).resolve().parent
 TOOLS = SKILL / "tools"
@@ -30,8 +35,30 @@ NODE_MODULES = ["playwright-core", "@vue/compiler-sfc", "@babel/parser", "@babel
 MARK_BYTES = re.compile(rb' data-(?:u|uxb)="[^"]*"')
 WAITING = 3  # exit code: the pipeline stopped because it waits for an LLM result
 
-# name, number on the slides, what it does
-CLICKS = ["clicks", "clicks2", "clicks3", "clicks4", "clicks5", "clicks6"]  # one render folder per level of the block graph
+# Resolve the profile after parsing so explicit --no-* overrides always win.
+RISK_DEFAULTS = (
+    "risk_stop", "risk_order", "light_explore", "request_activity", "commit_evidence",
+    "stop_repeated_errors", "reuse_baseline", "overlap_graph", "recheck_baseline",
+    "reuse_assets", "share_timeouts", "bounded_screening", "reuse_probe_login",
+    "retry_confirm_row", "action_followups", "overlap_screening", "depth_step_evidence",
+    "parallel_watch", "probe_guard_release",
+)
+
+# Compare effective values (including explicit opt-outs) at the earliest affected step.
+# Downstream steps are invalidated by run_steps. Deep-only changes preserve broad review.
+STEP_OPTIONS = {
+    "record": ("legacy", "jobs", "profile_render", "reuse_baseline", "parallel_watch", "recheck_baseline"),
+    "inventory": ("reload_wait",),
+    "links": ("max_probe_clicks", "verify_links", "reuse_probe_login"),
+    "checklist": ("max_fields",),
+    "render-checklist": ("max_clicks", "click_depth", "overlap_graph", "risk_order", "risk_stop",
+                         "commit_evidence", "light_explore", "request_activity", "stop_repeated_errors",
+                         "share_timeouts", "reuse_assets", "bounded_screening", "retry_confirm_row",
+                         "action_followups", "overlap_screening"),
+    "depth": ("probe_guard_release", "depth_step_evidence", "no_prefix_reuse", "ground_missing",
+              "ground_batch_size", "replay", "depth_limit", "depth_seconds"),
+}
+
 
 STEPS = [
     ("record", "0", "open every page once and record the API responses"),
@@ -42,6 +69,7 @@ STEPS = [
     ("propose", "4", "LLM: propose how to show the blocks that are still hidden"),
     ("render-proposals", "5", "run the LLM proposals on the real pages, freeze every state"),
     ("checks", "6", "program checks: page checks and relation checks"),
+    ("depth", "6b", "按风险选择多步场景并检查逐步断言"),
     ("review", "7", "LLM: rule walkthrough of the states, with the cause of each state"),
     ("summary", "-", "collect the numbers"),
 ]
@@ -72,19 +100,33 @@ def write_json(path: Path, value) -> None:
 class Pipeline:
     def __init__(self, args):
         self.args = args
-        self.cfg_path = Path(args.config).resolve()
-        self.cfg = read_json(self.cfg_path)
-        for key in ("root", "base", "pages"):
+        static = getattr(args, "command", None) == "functions" and args.stage != "run"
+        self.cfg_path = Path(args.config).resolve() if args.config else None
+        if self.cfg_path:
+            self.cfg = read_json(self.cfg_path)
+            base_dir = self.cfg_path.parent
+        else:
+            from scripts.function_pipeline import discover_pages
+            if not static:
+                raise Stop("browser execution needs --config with real routes and a base URL")
+            base_dir = Path(args.root).resolve()
+            self.cfg = {"root": ".", "pages": discover_pages(base_dir)}
+        for key in (("root", "pages") if static else ("root", "base", "pages")):
             if key not in self.cfg:
                 raise Stop(f"config is missing \"{key}\" ({self.cfg_path})")
         if not isinstance(self.cfg["pages"], dict) or not self.cfg["pages"]:
             raise Stop('config "pages" must be an object: {"/route": "src/views/page.vue", ...}')
-        self.root = (self.cfg_path.parent / self.cfg["root"]).resolve()
+        self.root = (base_dir / self.cfg["root"]).resolve()
         if not (self.root / "src").is_dir():
             raise Stop(f"project root has no src/ folder: {self.root}")
         for route, file in self.cfg["pages"].items():
             if not (self.root / file).is_file():
                 raise Stop(f"page file of {route} not found: {self.root / file}")
+        chosen_page = getattr(args, "page", None)
+        if chosen_page:
+            if chosen_page not in self.cfg["pages"]:
+                raise Stop(f"page is not in configuration: {chosen_page}")
+            self.cfg["pages"] = {chosen_page:self.cfg["pages"][chosen_page]}
         self.pages = self.cfg["pages"]
         self.pages_json = json.dumps(self.pages, ensure_ascii=False)
         self.routes = ",".join(self.pages)
@@ -93,16 +135,21 @@ class Pipeline:
         (self.out / "logs").mkdir(exist_ok=True)
         self.state_path = self.out / "state.json"
         self.state = read_json(self.state_path) if self.state_path.exists() else {"done": {}}
+        self.temp_dir = configure_temp()
         self.env = dict(os.environ)
         modules = args.node_modules or self.cfg.get("nodeModules")
         if modules:
-            modules = str((self.cfg_path.parent / modules).resolve()) if not os.path.isabs(modules) else modules
+            modules = str((base_dir / modules).resolve()) if not os.path.isabs(modules) else modules
             self.env["NODE_PATH"] = modules + (os.pathsep + self.env["NODE_PATH"] if self.env.get("NODE_PATH") else "")
         elif (SKILL / "node_modules").is_dir() and not self.env.get("NODE_PATH"):
             self.env["NODE_PATH"] = str(SKILL / "node_modules")
         # the tools read a config without "root" and with the pages as a list
         self.explore_cfg = self.out / "config.explore.json"
-        write_json(self.explore_cfg, {**{k: v for k, v in self.cfg.items() if k not in ("root", "pages", "name", "nodeModules")}, "pages": list(self.pages)})
+        if not static:
+            if (getattr(args, "command", None) == "run" and self.state_path.is_file() and self.explore_cfg.is_file()
+                    and read_json(self.explore_cfg).get("pages") != list(self.pages)):
+                raise Stop("Page selection changed. Use a separate output directory for each page selection.")
+            write_json(self.explore_cfg, {**{k: v for k, v in self.cfg.items() if k not in ("root", "pages", "name", "nodeModules")}, "pages": list(self.pages)})
         # result locations
         o = self.out
         self.rec = o / "0-record"
@@ -143,13 +190,62 @@ class Pipeline:
             raise Stop(f"{tool} failed (exit {p.returncode}); full output in {log}")
         return p.stdout
 
+    def render_cache(self):
+        # Separate runs (including resumes) and invalidate on local source changes.
+        version = hashlib.sha256()
+        for file in sorted((self.root / "src").rglob("*")):
+            if "node_modules" not in file.parts and file.is_file():
+                stat = file.stat()
+                version.update(f"{file}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+        return self.cache_root / version.hexdigest()
+
+    def render_flags(self, marked: bool) -> list:
+        argv = ["--profile-render"] if getattr(self.args, "profile_render", False) else []
+        if marked and getattr(self.args, "recheck_baseline", False):
+            argv.append("--recheck-baseline")
+        if marked and getattr(self.args, "risk_stop", False):
+            argv.append("--risk-stop")
+        if marked and getattr(self.args, "stop_repeated_errors", False) and not self.args.legacy:
+            argv.append("--stop-repeated-errors")
+        if marked and getattr(self.args, "light_explore", False):
+            argv.append("--light-explore")
+        if marked and (getattr(self.args, "request_activity", False) or getattr(self.args, "light_explore", False)):
+            argv.append("--request-activity")
+        if marked and getattr(self.args, "commit_evidence", False):
+            argv.append("--commit-evidence")
+        if marked and getattr(self.args, "risk_order", False):
+            argv.append("--risk-order")
+        if not self.args.legacy:
+            argv.append("--fast")
+            if marked:
+                argv += ["--cache-dir", self.render_cache()]
+                if getattr(self.args, "parallel_watch", False):
+                    argv.append("--parallel-watch")
+                if getattr(self.args, "bounded_screening", False):
+                    argv.append("--bounded-screening")
+                if getattr(self.args, "share_timeouts", False):
+                    argv.append("--share-timeouts")
+                if getattr(self.args, "reuse_assets", False):
+                    argv.append("--reuse-assets")
+        if marked:
+            argv += ["--inventory", self.inv]
+        return argv
+
     def explore(self, step: str, name: str, candidates: Path | None, marked: bool = True) -> Path:
         out = (self.rec if name == "record" else self.runs / name)
         argv = ["--config", self.explore_cfg, "--pages", self.routes, "--jobs", self.args.jobs, "--out", out]
-        if marked:
-            argv += ["--inventory", self.inv]
+        argv += self.render_flags(marked)
+        if name == "fields" and getattr(self.args, "overlap_screening", False):
+            argv.append("--overlap-screening")
+        if name.startswith("clicks") and getattr(self.args, "action_followups", False):
+            argv.append("--action-followups")
+        if name.startswith("clicks") and getattr(self.args, "retry_confirm_row", False):
+            argv.append("--block-writes")
         if candidates is not None:
             argv += ["--candidates", candidates, "--no-checklist"]
+            baseline = self.runs / "endpoints" / "report.json"
+            if marked and not self.args.legacy and baseline.is_file():
+                argv += ["--baseline-report", baseline]
         elif name == "record":
             argv += ["--no-checklist"]
         self.node(step, "explore.js", *argv)
@@ -160,8 +256,10 @@ class Pipeline:
     def marked_files(self) -> list[Path]:
         return [p for p in (self.root / "src").rglob("*.vue") if "node_modules" not in p.parts and b'data-u="' in p.read_bytes()]
 
-    def click_names(self) -> list[str]:
-        return [n for n in CLICKS if (self.runs / n / "report.json").exists()]
+    def click_names(self, *, include_partial=False) -> list[str]:
+        folders = [p for p in self.runs.glob("clicks*") if re.fullmatch(r"clicks(?:[1-9]\d*)?", p.name)
+                   and p.is_dir() and (include_partial or (p / "report.json").exists())]
+        return [p.name for p in sorted(folders, key=lambda p: int(p.name[6:] or 1))]
 
     def reports(self, names) -> list[Path]:
         return [self.runs / n / "report.json" for n in names if (self.runs / n / "report.json").exists()]
@@ -182,12 +280,14 @@ class Pipeline:
                 f"  It must produce: {what}\n"
                 f"  Then run the same `main.py run` command again; it continues from here.\n"
                 f"  (Or pass --llm-cmd '<command that reads the prompt on stdin>' to run it automatically.)", WAITING)
-        say(f"    running: {self.args.llm_cmd}")
-        log = self.out / "logs" / f"{step}.llm.log"
+        if self.run_llm(step, prompt) != 0 or not done():
+            raise Stop(f"the LLM command finished but did not produce {what}; see {self.out / 'logs' / f'{step}.llm.log'}")
+
+    def run_llm(self, step: str, prompt: Path, tag: str = "") -> int:
+        say(f"    running: {self.args.llm_cmd}{' [' + tag + ']' if tag else ''}")
+        log = self.out / "logs" / f"{step}{'.' + tag if tag else ''}.llm.log"
         with prompt.open(encoding="utf-8") as stdin, log.open("a", encoding="utf-8") as fh:
-            p = subprocess.run(self.args.llm_cmd, shell=True, stdin=stdin, stdout=fh, stderr=subprocess.STDOUT, cwd=str(self.out), env=self.env)
-        if p.returncode != 0 or not done():
-            raise Stop(f"the LLM command finished (exit {p.returncode}) but did not produce {what}; see {log}")
+            return subprocess.run(self.args.llm_cmd, shell=True, stdin=stdin, stdout=fh, stderr=subprocess.STDOUT, cwd=str(self.out), env=self.env).returncode
 
     # ---- preflight -----------------------------------------------------------------------------
 
@@ -210,11 +310,27 @@ class Pipeline:
     # ---- steps ---------------------------------------------------------------------------------
 
     def step_record(self) -> str:
-        if self.marked_files() and not self.inv.exists():
+        marked = bool(self.marked_files())
+        verified = marked and (getattr(self.args, "risk_driven", False) or getattr(self.args, "reuse_baseline", False))
+        self.ready_marks = None
+        if verified:
+            version = self.render_cache()
+            self.node("record", "content-inventory.js", "--root", self.root, "--verify-marked", "--out", self.inv)
+        if marked and not self.inv.exists():
             raise Stop("the source already carries data-u marks from an earlier run, but this output folder has no inventory.\n"
                        f"  Run: python3 main.py restore --config {self.cfg_path}   and start again.")
-        self.explore("record", "record", None, marked=False)
+        # Before a first marking pass the browser still sees unmarked source.
+        # Only an already verified tree can use the same recording as the checklist.
+        stop = getattr(self.args, "to_step", None)
+        reuse = verified and getattr(self.args, "reuse_baseline", False) and not self.args.legacy and (
+            not stop or NAMES.index(stop) >= NAMES.index("render-checklist"))
+        self.explore("record", "record", None, marked=reuse)
         pages = read_json(self.rec / "report.json")
+        if verified:
+            ids = {u["id"] for u in read_json(self.inv)["units"] if u.get("kind") != "message"}
+            if ({p["route"] for p in pages} == set(self.pages) and
+                    all(p.get("stable") and ids.intersection(p.get("baselineUnits", [])) for p in pages)):
+                self.ready_marks = version
         n = sum(len(p.get("seeds") or []) for p in pages)
         unstable = [p["route"] for p in pages if not p.get("stable")]
         moved = [p["route"] for p in pages if p["route"] not in (p.get("finalUrl") or p["route"])]
@@ -236,14 +352,26 @@ class Pipeline:
         units = read_json(self.inv)["units"]
         say("    The source files now carry data-u marks. The dev server must serve the marked files:")
         say("    most dev servers reload by themselves; restart it if the next steps report no blocks.")
-        time.sleep(float(self.args.reload_wait))
+        delay = self.args.reload_wait
+        if delay is None and getattr(self, "ready_marks", None) and self.render_cache() == self.ready_marks:
+            say("    already observed verified marks on every selected page; no reload needed")
+        else:
+            time.sleep(float(delay) if delay is not None else 8)
         return f"{len(units)} content blocks in the project, {len(self.marked_files())} files marked"
 
     def step_links(self) -> str:
         self.node("links", "component-graph.js", "--root", self.root, "--pages", self.pages_json, "--run", self.rec, "--inventory", self.inv, "--out", self.graph)
         self.node("links", "flow-links.js", "--root", self.root, "--graph", self.graph, "--run", self.rec, "--out", self.flow)
+        probe_flags = [] if self.args.legacy else ["--fast"]
+        if self.args.verify_links:
+            probe_flags = ["--verify-all"]
+        if (getattr(self.args, "reuse_probe_login", False) and probe_flags == ["--fast"]
+                and len(self.pages) == 1 and getattr(self, "ready_marks", None)
+                and self.ready_marks == self.render_cache()):
+            probe_flags += ["--cache-dir", self.ready_marks]
         self.node("links", "click-probe.js", "--config", self.explore_cfg, "--root", self.root, "--graph", self.graph, "--run", self.rec,
-                  "--flow", self.flow, "--inventory", self.inv, "--out", self.probe, *(["--verify-all"] if self.args.verify_links else []))
+                  "--flow", self.flow, "--inventory", self.inv, "--out", self.probe, "--jobs", self.args.jobs,
+                  "--max", getattr(self.args, "max_probe_clicks", 0), *probe_flags)
         s = read_json(self.flow)["summary"]
         t = (read_json(self.probe).get("summary") or {})
         tr, nm = t.get("traced", {}), t.get("nameOnly", {})
@@ -251,31 +379,53 @@ class Pipeline:
                 + f"), {s.get('nameLinked', 0)} by name ({nm.get('confirmed', 0)} seen on the page)")
 
     def step_checklist(self) -> str:
-        self.node("checklist", "data-shapes.js", "--run", self.rec, "--out", self.cand_fields, "--max", self.args.max_fields, "--probe", self.probe)
+        self.node("checklist", "data-shapes.js", "--run", self.rec, "--out", self.cand_fields, "--max", self.args.max_fields, "--probe", self.probe,
+                      *([] if self.args.legacy else ["--graph", self.graph, "--root", self.root]))
         nf = sum(len(v) for v in read_json(self.cand_fields).values())
         return f"{nf} field changes (the 4 endpoint situations and the click paths of the block graph are added while rendering)"
 
-    def step_render_checklist(self) -> str:
+    def render_data(self) -> None:
         self.explore("render-checklist", "endpoints", None)
         base = read_json(self.runs / "endpoints" / "report.json")
         if not any(p.get("baselineUnits") for p in base):
             raise Stop("no marked content block is visible on any page. The dev server is probably still serving the unmarked files:\n"
                        "  restart it, then run the same command again.")
         self.explore("render-checklist", "fields", self.cand_fields)
+
+    def step_render_checklist(self) -> str:
+        prepared = []
+        if getattr(self.args, "overlap_graph", False):
+            version = self.render_cache()
+            target = self.cache_root / "static-blocks.json"
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                task = worker.submit(self.node, "static-blocks", "block-graph.js", "--root", self.root,
+                                     "--pages", self.pages_json, "--inventory", self.inv, "--flow", self.flow,
+                                     "--run", self.rec, "--prepare", target)
+                self.render_data()
+                task.result()
+            if self.render_cache() == version:
+                prepared = ["--prepared", target]
+            else:
+                say("    source changed during rendering; rebuilding the static graph")
+        else:
+            self.render_data()
         # clicks: level by level along the block graph. Each level clicks the buttons inside the blocks that the
         # previous level brought on screen; the result of each level confirms or leaves open the predicted edges.
-        for name in CLICKS:
+        for name in self.click_names(include_partial=True):
             shutil.rmtree(self.runs / name, ignore_errors=True)
         for f in self.cand_clicks.parent.glob("clicks*.json"):
             f.unlink()
         self.blocks.unlink(missing_ok=True)
         last = None
-        for level, name in enumerate(CLICKS[: int(self.args.click_depth)], start=1):
+        for level in range(1, int(self.args.click_depth) + 1):
+            name = "clicks" if level == 1 else f"clicks{level}"
             cand = self.cand_clicks if level == 1 else self.cand_clicks.with_name(f"clicks{level}.json")
             argv = ["--root", self.root, "--pages", self.pages_json, "--inventory", self.inv, "--baseline", self.runs / "endpoints" / "report.json",
                     "--state", self.blocks, "--out", cand, "--max", self.args.max_clicks, "--depth", self.args.click_depth, "--flow", self.flow, "--run", self.rec,
                     "--data", f"{self.runs / 'endpoints' / 'report.json'},{self.runs / 'fields' / 'report.json'}", "--data-candidates", self.cand_fields]
-            self.node("render-checklist", "block-graph.js", *argv, *(["--report", last] if last else []))
+            if getattr(self.args, "retry_confirm_row", False):
+                argv.append("--retry-confirm-row")
+            self.node("render-checklist", "block-graph.js", *argv, *(["--report", last] if last else prepared))
             if not any(read_json(cand).values()):
                 cand.unlink()
                 break
@@ -291,7 +441,7 @@ class Pipeline:
 
     def step_propose(self) -> str:
         self.node("propose", "targets.js", "--root", self.root, "--inventory", self.inv, "--pages", self.pages_json,
-                  "--reports", ",".join(str(r) for r in self.reports(["endpoints", "fields", *CLICKS])), "--out", self.targets, "--blocks", self.blocks)
+                  "--reports", ",".join(str(r) for r in self.reports(["endpoints", "fields", *self.click_names()])), "--out", self.targets, "--blocks", self.blocks)
         t = read_json(self.targets)
         n = sum(len(p["targets"]) for p in t.values())
         placeholder = self.cand_llm.with_suffix(".placeholder")  # marks an empty file written by this script, not by an LLM
@@ -327,12 +477,12 @@ class Pipeline:
 
     def step_checks(self) -> str:
         self.checks.mkdir(parents=True, exist_ok=True)
-        for name in ("endpoints", "fields", *CLICKS, "llm"):
+        for name in ("endpoints", "fields", *self.click_names(), "llm"):
             if (self.runs / name).is_dir():
                 self.node("checks", "relations.js", "--run", self.runs / name, "--out", self.runs / name / "relations.json")
         self.node("checks", "relations.js", "--run", self.runs, "--out", self.checks / "relations.json")
         problems = []
-        for name in ("endpoints", "fields", *CLICKS, "llm"):
+        for name in ("endpoints", "fields", *self.click_names(), "llm"):
             for rep in sorted((self.runs / name).glob("*/report.json")) if (self.runs / name).is_dir() else []:
                 page = read_json(rep)
                 for s in page["states"]:
@@ -340,6 +490,13 @@ class Pipeline:
                         problems.append({"route": page["route"], "run": name, "state": s["id"], "cause": (s.get("from") or [""])[0],
                                          "check": pr["check"], "level": pr["level"], "detail": pr["detail"],
                                          "screenshot": str(rep.parent / f"{s['id']}.png"), "frozenPage": str(rep.parent / f"{s['id']}.html")})
+                # an error thrown by a candidate whose page looks like a state seen before (see explore.js)
+                for c in page["candidates"]:
+                    sid = "baseline" if c["outcome"] == "same-as-baseline" else c["outcome"].split(":", 1)[-1]
+                    for pr in c.get("problems") or []:
+                        problems.append({"route": page["route"], "run": name, "state": sid, "cause": c["id"],
+                                         "check": pr["check"], "level": pr["level"], "detail": pr["detail"],
+                                         "screenshot": str(rep.parent / f"{sid}.png"), "frozenPage": str(rep.parent / f"{sid}.html")})
         write_json(self.checks / "page-problems.json", problems)
         # the injected request failure restated by the request library is kept in the file but not counted as a finding
         counted = [p for p in problems if p["check"] != "request-error-uncaught"]
@@ -347,25 +504,86 @@ class Pipeline:
         rel = read_json(self.checks / "relations.json")
         return f"page checks: {len(distinct)} distinct findings in {len(counted)} states ({len(problems) - len(counted)} uncaught request errors set apart); relation checks: {sum(len(p['findings']) for p in rel['pages'])} findings"
 
+    def step_depth(self) -> str:
+        from scripts import function_pipeline
+        opts = argparse.Namespace(from_run=self.out, route=None, stage="run", strategy="rules",
+                                  plans=None, model=None, jobs=self.args.jobs, limit=self.args.depth_limit,
+                                  risk_first=True, depth_seconds=self.args.depth_seconds,
+                                  no_prefix_reuse=getattr(self.args, "no_prefix_reuse", False),
+                                  ground_missing=self.args.ground_missing, ground_batch_size=self.args.ground_batch_size,
+                                  replay=self.args.replay)
+        try:
+            function_pipeline.run(self, opts)
+        except (KeyError, ValueError, OSError, TypeError) as exc:
+            raise Stop(f"depth: {exc}") from exc
+        result = read_json(self.out / "functional/results.json")
+        return f"{len(result['results'])} scenarios, {result['counts'].get('candidate', 0)} to review"
+
+    def review_inputs(self):
+        from scripts.review_reuse import digest
+        names = [n for n in ("endpoints", "fields", *self.click_names(), "llm") if (self.runs / n / "report.json").exists()]
+        chosen = self.choose_states(names, int(self.args.review_limit))
+        cands = [c for c in (self.cand_fields, *sorted(self.cand_clicks.parent.glob("clicks*.json")), self.cand_llm) if c.exists()]
+        context = digest([getattr(self.args, "review_cache_key", None), self.args.llm_cmd, self.review_prompt(),
+                          self.args.review_jobs, self.args.review_batch_size],
+                         [SKILL/"references/ux-rules.md", SKILL/"scripts/review_queue.py"])
+        inputs = [self.inv, *cands, TOOLS/"states-to-review.js", TOOLS/"relations.js",
+                  TOOLS/"commit-evidence.js", TOOLS/"request-activity.js", TOOLS/"task-impact.js", SKILL/"scripts/review_method.py"]
+        extensions = ("png",) if getattr(self.args,"review_images_only",False) else ("png","html")
+        for name in names:
+            inputs.extend(sorted((self.runs/name).glob("*/report.json")))
+            inputs.append(self.runs/name/"relations.json")
+            for ext in extensions:
+                inputs.extend(sorted((self.runs/name).glob("*/baseline."+ext)))
+        for key in chosen:
+            inputs.extend(self.runs/(key+"."+ext) for ext in extensions)
+        return names, chosen, cands, context, digest([context,chosen], inputs)
+
     def step_review(self) -> str:
         if self.args.skip_llm:
             return "LLM step skipped (--skip-llm)"
-        names = [n for n in ("endpoints", "fields", *CLICKS, "llm") if (self.runs / n / "report.json").exists()]
+        from scripts.review_reuse import restore
+        names, chosen, cands, context, source = self.review_inputs()
+        self.review_source = source
         select = self.review / "select.txt"
         packets = self.review / "preview" / "run" / "transition-packets"
+        manifest = self.review / "input-digest.json"
+        if packets.is_dir() and (not select.exists() or select.read_text(encoding="utf-8").splitlines() != chosen
+                                 or not manifest.exists() or read_json(manifest) != source):
+            previous = self.review.with_name(f"7-review-previous-{time.time_ns()}")
+            self.review.rename(previous)
+            say(f"    review inputs changed, prior results kept at {previous}")
         if not packets.is_dir():
             self.review.mkdir(parents=True, exist_ok=True)
-            chosen = self.choose_states(names, int(self.args.review_limit))
             select.write_text("\n".join(chosen) + "\n", encoding="utf-8")
-            cands = [str(c) for c in (self.cand_fields, *sorted(self.cand_clicks.parent.glob("clicks*.json")), self.cand_llm) if c.exists()]
             self.node("review", "states-to-review.js", "--runs", ",".join(str(self.runs / n) for n in names), "--out", self.review,
-                      "--candidates", ",".join(cands), "--inventory", self.inv, "--select", select)
+                      *(["--candidates", ",".join(map(str,cands))] if cands else []), "--inventory", self.inv, "--select", select,
+                      *(["--images-only"] if getattr(self.args,"review_images_only",False) else []))
+            write_json(manifest, source)
+            if getattr(self.args, "review_cache_key", None):
+                write_json(packets.parent / "reuse-context.json", context)
+                previous = sorted(self.review.parent.glob("7-review-previous-*"), reverse=True)
+                reused = restore(self.review, previous, context, 1 if self.args.legacy else self.args.review_batch_size,
+                                 not self.args.legacy, not (self.args.legacy or self.args.review_all_rules))
+                write_json(self.review / "reuse.json", {"packets": reused})
+                say(f"    reused {reused} packets from identical review batches")
         (self.review / "prompt.md").write_text(self.review_prompt(), encoding="utf-8")
         ledger = self.review / "preview" / "run" / "transition-review-ledger.json"
 
         def pending() -> list[str]:
             return sorted(e["transitionId"] for e in read_json(ledger).get("entries", []) if e.get("status") == "pending")
 
+        # Several reviewers at once, each on its own share of the pages. Whatever they leave is done by the single reviewer below.
+        workers = min(self.args.review_jobs, len({(p.get("transition", {}).get("pageId"), (p.get("imagesToInspect") or [None])[0])
+                                                  for p in map(read_json, packets.glob("TR-*.json"))}))
+        if self.args.llm_cmd and workers > 1 and not self.args.legacy and self.args.review_batch_size > 1 and pending():
+            prompts = []
+            for i in range(workers):
+                prompts.append(self.review / f"prompt.{i}.md")
+                prompts[-1].write_text(self.review_prompt(f"{i}/{workers}"), encoding="utf-8")
+                (self.review / "preview" / "run" / "results-draft" / f"w{i}").mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(workers) as pool:
+                list(pool.map(lambda i: self.run_llm("review", prompts[i], f"w{i}"), range(workers)))
         self.llm("review", self.review / "prompt.md", lambda: not pending(), f"a submitted result for every packet ({len(pending())} pending)")
         findings = self.review / "preview" / "run" / "ai-findings.json"
         n = len(read_json(findings).get("findings", [])) if findings.exists() else 0
@@ -383,10 +601,11 @@ class Pipeline:
                 continue
             last = self.coverage(names, sdir / f"coverage.{i}.json")
             rows.append({"stage": label, "shown": sum(len(p["seen"]) for p in last.values()), "total": sum(p["total"] for p in last.values())})
-        states = {n: self.state_count(n) for n in ("endpoints", "fields", *CLICKS, "llm") if (self.runs / n).is_dir()}
+        states = {n: self.state_count(n) for n in ("endpoints", "fields", *self.click_names(), "llm") if (self.runs / n).is_dir()}
         problems = read_json(self.checks / "page-problems.json") if (self.checks / "page-problems.json").exists() else []
         rel = read_json(self.checks / "relations.json") if (self.checks / "relations.json").exists() else {"pages": [], "count": {}}
         findings = self.review / "preview" / "run" / "ai-findings.json"
+        issues = read_json(findings).get("findings", []) if findings.exists() else None
         summary = {
             "project": self.cfg.get("name") or self.root.name, "pages": list(self.pages),
             "contentBlocks": rows, "statesPerRun": states, "statesTotal": sum(states.values()),
@@ -394,8 +613,36 @@ class Pipeline:
             "pageCheckFindings": len({(p["route"], p["check"], p["detail"][:70]) for p in problems if p["check"] != "request-error-uncaught"}),
             "uncaughtRequestErrors": len({(p["route"], p["detail"][:70]) for p in problems if p["check"] == "request-error-uncaught"}),
             "relationCheckFindings": rel.get("count", {}),
-            "reviewFindings": len(read_json(findings).get("findings", [])) if findings.exists() else None,
+            "reviewFindings": len(issues) if issues is not None else None,
+            "reviewObservations": sum(f.get("observationCount", 1) for f in issues) if issues is not None else None,
+            "reviewAffectedTransitions": len({f["transitionId"] for f in issues}) if issues is not None else None,
         }
+        if "depth" in self.state["done"]:
+            result = read_json(self.out / "functional/results.json")
+            budget = read_json(self.out / "functional/budget.json")
+            summary["depth"] = dict(counts=result["counts"], scenarios=len(result["results"]),
+                                    reviewGroups=len(result["reviewGroups"]) if "reviewGroups" in result else None,
+                                    functions=len(result["functions"]), relations=len(result["relationsTested"]),
+                                    blocked=len(budget["blocked"]),
+                                    skipped=len(result["skipped"]),
+                                    timeSkipped=sum(s["reason"] == "time budget" for s in result["skipped"]),
+                                    budgetSkipped=sum(s["reason"] == "budget" for s in result["skipped"]))
+            if "uxChecks" in result:
+                ux = result["uxChecks"]
+                summary["depth"].update(uxSteps=len(ux["observations"]), uxPromoted=len(ux["promoted"]))
+            replay_path = self.out / "functional/reproduction.json"
+            if replay_path.is_file():
+                reproduction = read_json(replay_path)
+                summary["depth"].update(replayRounds=reproduction["rounds"], stableGroups=reproduction["stableGroups"])
+        selection = self.review / "select.txt"
+        ledger = self.review / "preview/run/transition-review-ledger.json"
+        if selection.exists() and ledger.exists():
+            selected = selection.read_text(encoding="utf-8").splitlines()
+            missing = [key for key in selected if not (self.runs / (key + ".png")).is_file()]
+            statuses = [e["status"] for e in read_json(ledger)["entries"]]
+            summary["walkthrough"] = dict(selected=len(selected), missingScreenshots=missing,
+                                          packets=len(statuses), pending=statuses.count("pending"),
+                                          needsRuntimeCheck=statuses.count("needs-runtime-check"))
         write_json(self.out / "summary.json", summary)
         lines = [f"# Summary: {summary['project']}", "", f"Pages: {', '.join(self.pages)}", "", "## Content blocks shown", "", "| After | Shown | Of |", "|---|---|---|"]
         lines += [f"| {r['stage']} | {r['shown']} | {r['total']} |" for r in rows]
@@ -404,6 +651,29 @@ class Pipeline:
         lines += ["", "## Findings", "", f"- Page checks: {summary['pageCheckFindings']} distinct (6-checks/page-problems.json); set apart: {summary['uncaughtRequestErrors']} uncaught request errors that only restate the injected failure",
                   f"- Relation checks: {json.dumps(summary['relationCheckFindings'], ensure_ascii=False)} (6-checks/relations.json)",
                   f"- Rule walkthrough: {summary['reviewFindings'] if summary['reviewFindings'] is not None else 'not run'} (7-review/preview/run/ai-findings.json)"]
+        if issues is not None:
+            lines.append(f"- Review observations before grouping: {summary['reviewObservations']} across "
+                         f"{summary['reviewAffectedTransitions']} affected transitions")
+        if "walkthrough" in summary:
+            w = summary["walkthrough"]
+            lines.append(f"- 选中 {w['selected']} 个非基线状态。含正常页面共 {w['packets']} 个走查包，"
+                         f"{w['pending']} 个未走查，{w['needsRuntimeCheck']} 个需运行时复核。")
+            if w["missingScreenshots"]:
+                lines.append("- 缺少截图，未作视觉判定的状态包括 " + "、".join(w["missingScreenshots"]))
+        if "depth" in summary:
+            d = summary["depth"]
+            grouped = f"归为 {d['reviewGroups']} 组待复核线索，" if d["reviewGroups"] is not None else ""
+            lines += ["", "## 深度探索", "",
+                      f"执行 {d['scenarios']} 个场景，待复核 {d['counts'].get('candidate', 0)} 个，{grouped}"
+                      f"证据不足 {d['counts'].get('inconclusive', 0)} 个。"
+                      f"有 {d['blocked']} 个假设缺少执行条件，因数量和时间预算分别跳过 {d['budgetSkipped']}、{d['timeSkipped']} 个。",
+                      "[逐步断言与截图](functional/FUNCTIONS.md) · [筛选依据](functional/budget.json)"]
+            if "uxSteps" in d:
+                lines += [f"[通用 UX 检查](functional/ux-checks.json)在 {d['uxSteps']} 个步骤观察到异常，"
+                          f"其中 {d['uxPromoted']} 条场景由通过转为待复核，已计入上述统计。"]
+            if d.get("replayRounds"):
+                lines += [f"额外复现 {d['replayRounds']} 轮，有 {d['stableGroups']} 组线索在每轮均有相同路径和断言失败。"
+                          " [复现记录](functional/reproduction.json)"]
         hidden = [f"- {r}: {', '.join(v)}" for r, v in summary["stillHidden"].items() if v]
         lines += ["", "## Content blocks never shown", ""] + (hidden or ["- none"])
         apart = [(r, p.get("registryOnly") or {}) for r, p in (last or {}).items()]
@@ -430,29 +700,50 @@ class Pipeline:
 
         A request that every page sends (who is logged in, the menu) gives the same state on every page. Such a
         cause is taken once: a state whose cause was already chosen on another page waits until no other is left.
+        So does a state that shows the same screen as a chosen one (a failed and an empty "who is logged in" both
+        leave a blank page).
         """
-        queues = []
+        from scripts.review_selection import prioritize
+
+        states, queues = {}, []
         for n in names:
             for rep in sorted((self.runs / n).glob("*/report.json")):
-                items = [(f"{n}/{rep.parent.name}/{s['id']}", " + ".join(sorted(s.get("from") or [])))
-                         for s in read_json(rep)["states"] if s["id"] != "baseline"]
+                items = []
+                report = read_json(rep)
+                candidates = {c["id"]: c for c in report.get("candidates", []) if c.get("id")}
+                for state in report["states"]:
+                    if state["id"] == "baseline":
+                        continue
+                    key = f"{n}/{rep.parent.name}/{state['id']}"
+                    candidate = candidates.get((state.get("from") or [None])[0])
+                    if candidate:
+                        state["writeObserved"] = bool(candidate.get("mockedWrites"))
+                        state["skippedActions"] = candidate.get("skippedActions")
+                    states[key] = state
+                    items.append(key)
                 if items:
                     queues.append(items)
-        chosen, used, late = [], set(), []
-        while queues and (limit <= 0 or len(chosen) < limit):
-            for q in list(queues):
-                if limit > 0 and len(chosen) >= limit:
-                    break
-                while q and q[0][1] and q[0][1] in used:
-                    late.append(q.pop(0)[0])
-                if q:
-                    name, cause = q.pop(0)
-                    chosen.append(name)
+        # Preserve the full-review order, including duplicates at the end.
+        chosen, used, shown, late = [], set(), set(), []
+        while queues:
+            pending = []
+            for q in queues:
+                while q:
+                    key = q.pop(0)
+                    state = states[key]
+                    cause = tuple(sorted(state.get("from") or []))
+                    screen = state.get("hash")
+                    if (cause and cause in used) or (screen and screen in shown):
+                        late.append(key)
+                        continue
+                    chosen.append(key)
                     used.add(cause)
-                if not q:
-                    queues.remove(q)
-        room = len(late) if limit <= 0 else max(0, limit - len(chosen))
-        return chosen + late[:room]
+                    shown.add(screen)
+                    break
+                if q:
+                    pending.append(q)
+            queues = pending
+        return prioritize(chosen + late, states, limit)
 
     # ---- prompts -------------------------------------------------------------------------------
 
@@ -485,50 +776,114 @@ Rules:
 - Final reply: per page, number of targets, number of candidates, number skipped. Nothing else.
 """
 
-    def review_prompt(self) -> str:
+    def review_prompt(self, shard: str = "") -> str:
         r = self.review
+        draft = r / 'preview' / 'run' / 'results-draft' / (f"w{shard.split('/')[0]}" if shard else "")
+        part = f" --shard {shard}" if shard else ""
+        size = 1 if self.args.legacy else self.args.review_batch_size
+        queue = f"python3 {shlex.quote(str(SKILL / 'scripts' / 'review_queue.py'))}"
+        root = shlex.quote(str(r))
+        if size > 1:
+            compact = " --compact" if getattr(self.args, "compact_review", False) else ""
+            fetch = f"Get the next page batch with `{queue} next-batch --root {root} --size {size}{part}{compact}`."
+            if compact:
+                fetch += (" Apply sharedPacketFields to every packet if present. Apply each instructionGroups entry"
+                          " only to its listed transitionIds. Keep all packet-specific instructions and evidence separate.")
+            inspect = "Open each distinct image in the top-level imagesToInspect once. Compare each state independently with the shared normal image. Never transfer a finding or observation between packets."
+            output = "a JSON array containing exactly one result per packet in this batch"
+            submit = f"{queue} submit-batch <result-file> --root {root} --size {size}{part}"
+        else:
+            fetch = f"List pending packets with `{queue} list --root {root}`. Read one with `{queue} show <TR-id> --root {root}`."
+            inspect = "Open every image in the packet's imagesToInspect."
+            output = "one JSON result for this packet"
+            submit = f"{queue} submit <result-file> --root {root}"
+        grouping = ""
+        answers = "\"ruleResults\": one entry per rule in the packet's reviewRules"
+        # Four answers in five say that a rule is satisfied or does not apply. Writing them costs most of the review
+        # and adds nothing to its result, so only the rules that are not satisfied get an answer.
+        if not (self.args.legacy or self.args.review_all_rules):
+            submit += " --findings-only"
+            answers = ('"ruleResults": one entry for each rule that is NOT satisfied (status finding, insufficient-evidence or needs-runtime-check); '
+                       'leave out the rules that pass or do not apply, and ignore any packet instruction that asks for an answer per rule')
+        if not self.args.legacy:
+            submit += " --require-issue-key"
+            grouping = """
+   Give every finding an "issueKey" string naming its specific trigger and user-visible failure.
+   Within one transition use the SAME key for consequences of one failure, across all affected rules.
+   Describe the whole issue in the first observation, then add supporting observations under the same key.
+   Example: a failed load redirects to an unrelated error page. Its misleading copy, lost navigation and absent recovery share one key.
+   Use distinct keys for independent defects even in the same form or rule, and for different triggering conditions.
+   Do not use a rule ID, transition ID or generic page name alone as the key. Keep all evidence."""
+        evidence_instruction = ("Use only packet evidence, rules and these screenshots. Do not read HTML or other files."
+                                if getattr(self.args,"review_images_only",False) else
+                                "Read frozenPages for text or structure when needed.")
         return f"""Task: UX rule walkthrough of rendered page states. Each "packet" names two screenshots of the same page: the normal page and one constructed state. Judge the state against the UX rules and submit one result per packet. You only read files and submit results; you do not run the app or a browser.
 
 Review root: {r}
 Rules (read first, all of it): {SKILL / 'references' / 'ux-rules.md'}
 Rule list as data: {r / 'preview' / 'run' / 'ux-rules.json'}
 
-For every pending packet:
-1. List what is pending:   python3 {SKILL / 'scripts' / 'review_queue.py'} list --root {r}
-2. Read the packet:        python3 {SKILL / 'scripts' / 'review_queue.py'} show <TR-id> --root {r}
-3. Open every image in `imagesToInspect` (paths are relative to {r / 'preview'}) and look at the pixels. `frozenPages` are the same states as self-contained HTML; read them when the text or structure matters.
-4. Follow `instructions` in the packet. When the packet has `cause`, it states exactly what was done to produce the state (which response was changed, which clicks were performed); judge whether the page's reaction fits that cause.
-5. Write the result as JSON to {r / 'preview' / 'run' / 'results-draft'}/<TR-id>.json with these fields:
+Repeat until the queue is empty.
+1. {fetch} Stop when the queue returns no output.
+2. {inspect} Image paths are relative to {r / 'preview'}. Inspect the pixels. {evidence_instruction}
+3. Follow each packet's instructions and evaluate its reaction to the actions and responses recorded in cause.
+4. Write {output} in {draft}. Include these fields in each result
    "transitionId", "verdict" (pass | finding | insufficient-evidence | needs-runtime-check),
    "imagesInspected" (exactly the packet's imagesToInspect),
-   "ruleResults": one entry per rule in the packet's reviewRules: {{"ruleId", "status" (pass | finding | not-applicable | insufficient-evidence | needs-runtime-check), "observation", "reason" (required when not-applicable), "evidence": [...]}},
+   {answers}: {{"ruleId", "status" (pass | finding | not-applicable | insufficient-evidence | needs-runtime-check), "observation", "reason" (required when not-applicable), "evidence": [...]}},
    "findings": [{{"ruleId", "severity" (blocker | critical | major | minor | trivial), "confidence" (proven | candidate), "title", "impact", "recommendation", "evidence": ["pages/<file>.png", ...]}}]
-   A finding with confidence "proven" must cite one of the inspected screenshots.
-6. Submit it:              python3 {SKILL / 'scripts' / 'review_queue.py'} submit <result file> --root {r}
+   Within a packet, use each ruleId at most once in ruleResults. Combine its observations and evidence there. Keep independent problems as separate entries in findings even when they share a ruleId.
+   A finding with confidence "proven" must cite one of the inspected screenshots.{grouping}
+5. Submit with `{submit}`.
    A rejected result prints REJECT lines; fix the file and submit again.
 
 Rules of conduct:
 - Report only problems of the product. A value that the cause itself set (for example a very long text) is test input; how the page copes with it is what counts.
 - The pages run on replayed recordings: a write does not change what later requests return. Do not report that.
-- Do not modify any file outside {r / 'preview' / 'run' / 'results-draft'} except through the submit command.
-- Stop when the list command prints nothing. Final reply: number of packets submitted and number of findings. Nothing else.
+- Do not modify any file outside {draft} except through the specified queue command.
+- Report only the number of packets submitted and the number of findings.
 """
 
     # ---- driver --------------------------------------------------------------------------------
 
     def run(self) -> int:
+        # Complete API bodies are private, short-lived and never written to the report tree.
+        with tempfile.TemporaryDirectory(prefix="walkthrough-", dir=self.temp_dir) as cache:
+            self.cache_root = Path(cache)
+            return self.run_steps()
+
+    def run_steps(self) -> int:
         first = NAMES.index(self.args.from_step) if self.args.from_step else 0
         last = NAMES.index(self.args.to_step) if self.args.to_step else len(NAMES) - 1
         self.preflight()
         for i, (name, num, text) in enumerate(STEPS):
             if i < first or i > last:
                 continue
+            done = self.state["done"]
+            if name == "depth" and not (self.args.depth_limit or getattr(self.args, "depth_all", False)):
+                if done.pop("depth", None) is not None:
+                    done.pop("summary", None)
+                    write_json(self.state_path, self.state)
+                continue
+            options = {key: getattr(self.args, key) for key in STEP_OPTIONS.get(name, ())
+                       if hasattr(self.args, key)}
+            if done.get(name, {}).get("options", {}) != options:
+                done.pop(name, None)
+            if name == "review" and hasattr(self.args, "review_limit") and not self.args.skip_llm:
+                previous = self.state["done"].get("review", {})
+                # Runs predating the saved limit sampled 12 states. Rebuild them for full review.
+                if (int(self.args.review_limit) != previous.get("limit", 12)
+                        or previous.get("result") == "LLM step skipped (--skip-llm)"
+                        or (previous and hasattr(self, "runs") and previous.get("source") != self.review_inputs()[-1])):
+                    self.state["done"].pop(name, None)
             label = f"[step {num}] {name}" if num != "-" else f"[{name}]"
             if name in self.state["done"] and not self.args.force and not (self.args.from_step and i >= first):
                 say(f"{label}: done earlier ({self.state['done'][name]['result']})")
                 continue
             say(f"{label}: {text}")
             for stale in NAMES[i:]:
+                if name == "depth" and stale == "review":
+                    continue  # existing broad review packets do not depend on the optional depth run
                 self.state["done"].pop(stale, None)  # this step runs again: its old result and all later ones no longer hold
             write_json(self.state_path, self.state)
             started = time.time()
@@ -538,15 +893,61 @@ Rules of conduct:
                 say(f"  STOPPED: {stop}")
                 return stop.code
             self.state["done"][name] = {"result": result, "seconds": round(time.time() - started), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            if options:
+                self.state["done"][name]["options"] = options
+            if name == "review" and hasattr(self.args, "review_limit"):
+                self.state["done"][name]["limit"] = int(self.args.review_limit)
+                if not self.args.skip_llm and getattr(self, "review_source", None):
+                    self.state["done"][name]["source"] = self.review_source
             write_json(self.state_path, self.state)
             say(f"  -> {result}")
         return 0
 
 
+def page_folder(route: str) -> str:
+    # Keep related routes distinct even if they differ only in punctuation or case.
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", route).strip("-")[:64] or "page"
+    return f"{slug}-{hashlib.sha256(route.encode()).hexdigest()[:12]}"
+
+
+def run_pages(args, command, routes) -> int:
+    """Run the selected routes sequentially. Each child has its own watchdog and checkpoints."""
+    from scripts import page_budget
+    out = Path(args.out).resolve()
+    if (out / "state.json").exists():
+        raise Stop("Single-run output exists. Use a new --out for per-page runs.")
+    index = out / "pages.json"
+    folders = {route: page_folder(route) for route in routes}
+    if index.exists() and read_json(index) != folders:
+        raise Stop("Page selection changed. Use a separate --out for each selection.")
+    write_json(index, folders)
+    codes = {}
+    for route, folder in folders.items():
+        dest = out / folder
+        say(f"[page] {route} → {dest}")
+        codes[route] = page_budget.supervise([*command, f"--page={route}", f"--out={dest}"],
+                                             dest, args.page_seconds)
+        write_json(out / "page-results.json", codes)
+        if codes[route] == WAITING:
+            return WAITING
+    return next((code for code in codes.values() if code), 0)
+
+
 def cmd_status(args) -> int:
-    path = Path(args.out).resolve() / "state.json"
+    out = Path(args.out).resolve()
+    if (out / "pages.json").exists():
+        for route in read_json(out / "pages.json"):
+            say(f"[page] {route}")
+            show_steps(out / page_folder(route) / "state.json")
+        return 0
+    return show_steps(out / "state.json")
+
+
+def show_steps(path: Path) -> int:
     done = read_json(path)["done"] if path.exists() else {}
     for name, num, text in STEPS:
+        if name == "depth" and name not in done:
+            continue
         d = done.get(name)
         say(f"{'done   ' if d else 'pending'}  step {num:<2} {name:<17} {d['result'] if d else text}")
     return 0
@@ -578,24 +979,146 @@ def main() -> int:
     run.add_argument("--force", action="store_true", help="run every selected step again, also finished ones")
     run.add_argument("--llm-cmd", help="shell command that receives a prompt on stdin and acts on it (an agent that can read and write files)")
     run.add_argument("--skip-llm", action="store_true", help="skip steps 4 and 7 (program steps only)")
-    run.add_argument("--review-limit", default="12", help="number of states for the rule walkthrough; 0 = all (default 12)")
+    run.add_argument("--page", help="只测试配置中的一条路由，使用独立输出目录")
+    run.add_argument("--risk-driven", action=argparse.BooleanOptionalAction, default=None, help="默认启用风险排序、轻量探索、表单证据和早停，每页上限 600 秒")
+    run.add_argument("--page-seconds", type=int, help="默认每页 600 秒（含模型），风险模式按页单独计时")
+    run.add_argument("--risk-stop", action=argparse.BooleanOptionalAction, default=None, help="按风险排序，两个同字段取值均无可见效果后跳过中间取值")
+    run.add_argument("--recheck-baseline", action=argparse.BooleanOptionalAction, default=None,
+                     help="正常页有 HTTP 错误时先重新录制，校验通过后复用稳定性探测与截图")
+    run.add_argument("--retry-confirm-row", action=argparse.BooleanOptionalAction, default=None, help="首行操作产生提示且未出现确认框时，尝试第二行，拦截写入")
+    run.add_argument("--reuse-probe-login", action=argparse.BooleanOptionalAction, default=None, help="单页探测复用本次稳定录制的登录态，若普通页校验失败则重新登录")
+    run.add_argument("--action-followups", action=argparse.BooleanOptionalAction, default=None, help="按点击步骤注入后续请求异常，优先验证末步操作")
+    run.add_argument("--parallel-watch", action=argparse.BooleanOptionalAction, default=None, help="录制时并行观察正常页变化并校验静态页面")
+    run.add_argument("--overlap-screening", action=argparse.BooleanOptionalAction, default=None, help="筛查长字段期间在共享并发限制内提前执行独立空值检查")
+    run.add_argument("--depth-step-evidence", action=argparse.BooleanOptionalAction, default=None, help="在整页流程的多步测试中沿用独立功能测试的逐步证据模式")
+    run.add_argument("--bounded-screening", action=argparse.BooleanOptionalAction, default=None, help="字段组合互相干扰且分组较小时，逐个执行所有未确认字段")
+    run.add_argument("--share-timeouts", action=argparse.BooleanOptionalAction, default=None, help="同一请求先记录等待，再在原页推进到超时，保留两份证据")
+    run.add_argument("--reuse-assets", action=argparse.BooleanOptionalAction, default=None, help="在本次运行的各渲染阶段复用同一版本的静态脚本、样式和字体")
+    run.add_argument("--reuse-baseline", action=argparse.BooleanOptionalAction, default=None,
+                     help="源代码已标记并通过校验时，复用同一次命令的正常页录制")
+    run.add_argument("--overlap-graph", action=argparse.BooleanOptionalAction, default=None,
+                     help="渲染接口与字段时并行构建静态块图，风险模式默认开启")
+    run.add_argument("--stop-repeated-errors", action=argparse.BooleanOptionalAction, default=None,
+                     help="持续重复请求并两次看到同一组错误提示时提前采证，风险模式默认开启")
+    run.add_argument("--light-explore", action=argparse.BooleanOptionalAction, default=None, help="启用轻量探索并采集请求频次")
+    run.add_argument("--request-activity", action=argparse.BooleanOptionalAction, default=None, help="对照变异前后同一接口的请求频次和白屏证据")
+    run.add_argument("--commit-evidence", action=argparse.BooleanOptionalAction, default=None, help="记录表单确认前后证据并为新增请求推断模拟标识")
+    run.add_argument("--risk-order", action=argparse.BooleanOptionalAction, default=None, help="优先执行影响任务完成的候选，保留原始状态归并顺序")
+    run.add_argument("--review-images-only", action="store_true", help="走查输入仅含审查包、规则和截图，不复制冻结 HTML")
+    run.add_argument("--review-cache-key", help="同一输出目录内复用完全相同的审查批次，指定模型版本和推理参数作为标识")
+    run.add_argument("--review-limit", type=int, default=0, metavar="N",
+                     help="走查最多选取 N 个非正常状态，默认 0 表示全部，正常页另计")
     run.add_argument("--node-modules", help="folder with playwright-core, @vue/compiler-sfc, @babel/parser")
-    run.add_argument("--jobs", default="4", help="pages rendered in parallel (default 4)")
-    run.add_argument("--max-fields", default="40", help="field changes per endpoint at most (default 40)")
-    run.add_argument("--max-clicks", default="25", help="click paths per page and level at most (default 25)")
-    run.add_argument("--click-depth", default="4", help="longest click path of the block graph (default 4)")
+    run.add_argument("--jobs", type=int, default=8, help="global limit for concurrent page opens (default 8)")
+    depth = run.add_mutually_exclusive_group()
+    depth.add_argument("--depth-limit", type=int, default=0, help="每页最多追加多少个风险优先的多步场景，0 表示全部")
+    depth.add_argument("--depth-all", action="store_true", default=None, help="执行所有可执行的规则场景（默认）")
+    depth.add_argument("--no-depth", "--no-depth-all", dest="depth_all", action="store_false", default=None,
+                       help="关闭多步测试，仅执行广度流程")
+    run.add_argument("--depth-seconds", type=int, help="深度渲染的软时间预算，到期不启动新组")
+    run.add_argument("--legacy", action="store_true", help="use the original rendering, probe and single-packet review")
+    run.add_argument("--review-jobs", type=int, default=4, help="reviewers working at the same time, each on its own pages (default 4; 1 = one after the other)")
+    run.add_argument("--review-all-rules", action="store_true", help="the reviewer writes an answer for every rule, also the satisfied ones (slower, as before)")
+    run.add_argument("--compact-review", action=argparse.BooleanOptionalAction, default=None, help="同页批次共用重复说明，默认每批最多 6 个包")
+    run.add_argument("--review-batch-size", type=int, help="同一页面每次走查的包数，紧凑模式默认 6，普通模式默认 4，1 表示逐包审查")
+    run.add_argument("--max-fields", type=int, default=0, help="每接口基础字段变体上限，默认 0 不限")
+    run.add_argument("--max-clicks", type=int, default=0, help="每页每层点击路径上限，默认 0 不限")
+    run.add_argument("--max-probe-clicks", type=int, default=0, help="每页字段探测的点击入口上限，默认 0 不限")
+    run.add_argument("--click-depth", type=int, default=4, help="点击图最大层数（默认 4）")
     run.add_argument("--verify-links", action="store_true", help="also check on the page the links that the static analysis is certain of (slower; default: trust them)")
-    run.add_argument("--reload-wait", default="8", help="seconds to wait after marking the source, for the dev server to reload (default 8)")
+    run.add_argument("--reload-wait", help="seconds to wait after marking the source, for the dev server to reload (default 8)")
     st = sub.add_parser("status", help="show which steps are done")
     st.add_argument("--out", required=True)
     rs = sub.add_parser("restore", help="remove the data-u marks from the project source")
     rs.add_argument("--config", required=True)
+    from scripts import function_pipeline
+    function_pipeline.add_command(sub)
+    function_pipeline.add_depth_flags(run)
     args = ap.parse_args()
+    if args.command == "functions":
+        if args.risk_first is None:
+            args.risk_first = args.strategy == "rules"
+        if args.probe_guard_release is None:
+            args.probe_guard_release = args.risk_first
+    if args.command == "run":
+        if args.risk_driven is None:
+            args.risk_driven = not args.legacy
+        # Dependent optimizations must not silently turn an explicitly disabled feature back on.
+        if args.request_activity is False:
+            if args.light_explore or args.risk_stop:
+                ap.error("--light-explore and --risk-stop require request activity")
+            args.light_explore = args.risk_stop = False
+        if args.risk_order is False:
+            if args.risk_stop:
+                ap.error("--risk-stop requires risk ordering")
+            args.risk_stop = False
+        if args.light_explore is False:
+            if args.stop_repeated_errors:
+                ap.error("--stop-repeated-errors requires light exploration")
+            args.stop_repeated_errors = False
+        elif args.stop_repeated_errors:
+            args.light_explore = True
+        for option in RISK_DEFAULTS:
+            if getattr(args, option) is None:
+                setattr(args, option, args.risk_driven)
+        if args.risk_stop:
+            args.risk_order = True
+        if args.risk_stop or args.light_explore:
+            args.request_activity = True
+        if args.risk_driven and args.page_seconds is None:
+            args.page_seconds = 600
+        if args.compact_review is None:
+            args.compact_review = not args.legacy
+        if args.review_batch_size is None:
+            args.review_batch_size = 6 if args.compact_review and not args.legacy else 4
+        if min(args.jobs, args.review_batch_size, args.review_jobs, args.click_depth) < 1:
+            ap.error("--jobs, --review-jobs, --review-batch-size and --click-depth must be positive")
+        if min(args.max_fields, args.max_clicks, args.max_probe_clicks, args.review_limit) < 0:
+            ap.error("--max-fields、--max-clicks、--max-probe-clicks 和 --review-limit 必须为非负整数")
+        if args.depth_all is None:
+            args.depth_all = not args.legacy and args.depth_limit == 0
+        if args.replay < 0 or args.ground_batch_size < 1:
+            ap.error("复现次数必须非负，补全批量必须为正")
+        if args.skip_llm and args.ground_missing:
+            ap.error("--ground-missing 与 --skip-llm 互斥")
+        if args.depth_limit < 0 or (not args.depth_limit and not args.depth_all and
+                (args.ground_missing or args.replay or args.depth_seconds is not None or "depth" in (args.from_step, args.to_step))):
+            ap.error("深度探索需要正整数 --depth-limit 或 --depth-all")
+        if args.depth_seconds is not None and args.depth_seconds < 1:
+            ap.error("--depth-seconds 必须大于零")
     try:
         if args.command == "status":
             return cmd_status(args)
         if args.command == "restore":
             return cmd_restore(args)
+        if args.command == "functions":
+            try:
+                pipeline = Pipeline(args)
+                with tempfile.TemporaryDirectory(prefix="functions-", dir=pipeline.temp_dir) as cache:
+                    pipeline.cache_root = Path(cache)
+                    return function_pipeline.run(pipeline)
+            except (KeyError, ValueError, OSError, TypeError) as exc:
+                raise Stop(f"functions: {exc}") from exc
+        if (Path(args.out) / "pages.json").exists() and (args.page or not args.risk_driven):
+            raise Stop("Per-page output exists. Use a separate --out for a single run.")
+        if args.page_seconds is not None:
+            if not 1 <= args.page_seconds <= 600:
+                ap.error("--page-seconds 应在 1 至 600 秒之间")
+            from scripts import page_budget
+            if not page_budget.guarded():
+                command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+                if args.risk_driven and not args.page:
+                    routes = read_json(Path(args.config)).get("pages")
+                    if isinstance(routes, dict) and len(routes) > 1:
+                        if not all(routes):
+                            raise Stop("Page routes must be non-empty.")
+                        return run_pages(args, command, routes)
+                if (Path(args.out) / "pages.json").exists():
+                    raise Stop("Page selection changed. Use a separate --out for each selection.")
+                code = page_budget.supervise(command, Path(args.out).resolve(), args.page_seconds)
+                if code == 124:
+                    say("测试超过时限，未完成的步骤不计为通过。请查看 budget.json 和 state.json。")
+                return code
         return Pipeline(args).run()
     except Stop as stop:
         say(f"ERROR: {stop}")

@@ -1,0 +1,12 @@
+{
+  "name": "tdesign-vue-next-starter",
+  "root": "../../testset/_survey/tdesign-vue-next-starter",
+  "base": "http://127.0.0.1:5342",
+  "pages": {
+    "/list/base": "src/pages/list/base/index.vue",
+    "/list/card": "src/pages/list/card/index.vue",
+    "/list/filter": "src/pages/list/filter/index.vue",
+    "/detail/advanced": "src/pages/detail/advanced/index.vue",
+    "/detail/deploy": "src/pages/detail/deploy/index.vue"
+  }
+}

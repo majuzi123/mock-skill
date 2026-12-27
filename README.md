@@ -124,15 +124,24 @@ python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/trial-report.md`
 - `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/interaction-path-review.html`
 
-## 状态构造与验证流程（一条命令）
+## 从功能图规划单页面多步交互
 
-`main.py` 把“录制 → 盘点 → 连接 → 固定清单 → 渲染 → LLM 补充 → 程序检查 → 规则走查”串成一条命令，直接在一个 Vue 项目上运行：
+用 `python3 main.py functions --root <项目目录> --stage graph --out <输出目录>` 直接从源码生成 `functional/GRAPH.md`，无需手写业务契约。去掉 `--stage graph` 可继续规划同一页面内的跨功能假设，按需展开到具体状态、按钮和 Mock。支持只读源码建图、复用旧实验、规则或 LLM 规划，以及逐步截图和断言。使用方法和公告管理示例见 [FUNCTIONS.md](FUNCTIONS.md)。
+
+## 单页面 UX 测试
+
+从仓库根目录运行。请先按 [PIPELINE.md](PIPELINE.md#一准备) 准备依赖、示例项目和开发服务。以下命令会给测试副本的 Vue 源码打标，执行单页状态探索、程序检查和页内多步测试，默认每页上限为 600 秒。
 
 ```bash
-python3 main.py run --config examples/vue-manage-system.json --out out/vms
+mkdir -p -m 700 ../tmp
+export TMPDIR="$(cd ../tmp && pwd)"
+export TMP="$TMPDIR" TEMP="$TMPDIR"
+OUT="$(mktemp -d "$TMPDIR/webdetector.XXXXXXXX")"
+python3 main.py run --config examples/vue-manage-system.json --page /system-user \
+  --out "$OUT" --skip-llm --profile-render
 ```
 
-准备工作、项目配置的写法、两个 LLM 步骤怎么交接、输出目录的含义和已知限制，见 [PIPELINE.md](PIPELINE.md)。这条流程独立于上面的 S0–S9 编排，只共用其中的渲染、冻结和 20 条规则的审查脚本。
+打开 `$OUT/SUMMARY.md` 查看汇总。模型走查、续跑、源码还原和七项目对照见 [PIPELINE.md](PIPELINE.md)，默认风险模式和各项关闭方式见 [RISK.md](RISK.md)。这条流程可独立于上面的 S0–S9 编排使用。
 
 ## 已知边界与未实现清单
 

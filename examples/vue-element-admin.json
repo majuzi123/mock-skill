@@ -15,5 +15,25 @@
     "/table/complex-table": "src/views/table/complex-table.vue",
     "/example/list": "src/views/example/list.vue",
     "/permission/role": "src/views/permission/role.vue"
-  }
+  },
+  "identities": [
+    {
+      "name": "editor",
+      "login": {
+        "url": "http://localhost:5314/#/login",
+        "steps": [
+          {
+            "fill": [
+              "input[name='username']",
+              "editor"
+            ]
+          },
+          {
+            "click": ".login-container button"
+          }
+        ],
+        "wait": 3000
+      }
+    }
+  ]
 }

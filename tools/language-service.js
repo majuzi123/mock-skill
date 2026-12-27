@@ -126,7 +126,17 @@ function createService(root0) {
 
   const inProject = (f) => f.startsWith(`${root}/`) && !/\/node_modules\//.test(f);
   const lineOf = (file, offset) => (textOf(file) || '').slice(0, offset).split('\n').length;
-  const ask = (method, file, offset) => { try { return proxy[method](file, offset) || []; } catch (e) { return []; } };
+  // Definitions reached through multiple import chains share one immutable
+  // project snapshot. Cache the raw service call before path-specific filtering.
+  const queries = new Map();
+  const ask = (method, file, offset) => {
+    const key = method + ':' + file + ':' + offset;
+    if (!queries.has(key)) {
+      try { queries.set(key, proxy[method](file, offset) || []); }
+      catch (e) { return []; }
+    }
+    return queries.get(key);
+  };
   const answers = new Map();
 
   function at(rel, offset) {

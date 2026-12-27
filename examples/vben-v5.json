@@ -1,0 +1,28 @@
+{
+  "name": "vben-v5",
+  "root": "../../testset/_survey/vue-vben-admin/playground",
+  "base": "http://127.0.0.1:5341",
+  "login": {
+    "url": "http://127.0.0.1:5341/auth/login",
+    "steps": [
+      {
+        "storage": {
+          "vben-web-play-5.8.0-dev-core-access": {
+            "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MCwicGFzc3dvcmQiOiIxMjM0NTYiLCJyZWFsTmFtZSI6IlZiZW4iLCJyb2xlcyI6WyJzdXBlciJdLCJ1c2VybmFtZSI6InZiZW4iLCJob21lUGF0aCI6Ii9kYXNoYm9hcmQvd29ya3NwYWNlIiwiaWF0IjoxNzk4MDI0NTI4LCJleHAiOjE3OTg2MjkzMjh9.Y_m7GIt1cpb72wT-W7oFIYGcnlhhoAIpTt7TrlqC-m4",
+            "accessCodes": [],
+            "refreshToken": null,
+            "isLockScreen": false
+          }
+        }
+      }
+    ],
+    "wait": 500
+  },
+  "pages": {
+    "/system/user": "src/views/system/user/list.vue",
+    "/system/role": "src/views/system/role/list.vue",
+    "/system/menu": "src/views/system/menu/list.vue",
+    "/system/dept": "src/views/system/dept/list.vue",
+    "/system/dict": "src/views/system/dict/list.vue"
+  }
+}

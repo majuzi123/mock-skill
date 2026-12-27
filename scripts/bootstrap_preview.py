@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _lib import require_root  # noqa: E402
 
 TOOL_FILES = [
+    "project-temp.js",
     "gate.js", "shot.js", "render.js", "render-scene.js", "freeze.js", "browser.js", "fonts.js",
     "normalize-snapshot.js", "embed-check.js", "flow.js", "sitemap.js", "load-specs.js", "_lib.js",
 ]
@@ -43,7 +44,8 @@ def main() -> int:
     for name in TOOL_FILES:
         copies.append((skill / "tools" / name, tools_dir / name))
     # A.2.1 also documents shot.js directly under preview/tmp.
-    copies.append((skill / "tools/shot.js", tmp / "shot.js"))
+    for name in ("shot.js", "project-temp.js"):
+        copies.append((skill / "tools" / name, tmp / name))
 
     for src, dst in copies:
         if not src.exists():

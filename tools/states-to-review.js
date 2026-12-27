@@ -40,13 +40,43 @@ const unitText = (id) => { const u = units.get(id); return u ? `${u.kind} "${(u.
 function describe(c) {
   const id = c.id.replace(/^[\w-]+:/, '');
   const p = proposals.get(id);
-  const key = c.key || (p && p.endpoint) || '';
+  let key = c.key || (p && p.endpoint) || '';
   const acts = p && p.actions ? p.actions.map((a) => (a.click ? `click ${a.click}` : a.fill ? `fill ${a.fill[0]} with "${a.fill[1]}"` : a.hover ? `hover ${a.hover}` : JSON.stringify(a))) : [];
-  let s;
+  let s, requestAtAction;
   const shape = /^(null|long|huge|many) (\S+ \S+) (.*)$/.exec(id);
   const empty = /^empty (\S+ \S+) (.*)$/.exec(id);
-  if (shape) s = `In the response of ${shape[2]}, ${{ null: `the value at \`${shape[3]}\` is null (missing)`, long: `the text at \`${shape[3]}\` is very long (about 190 characters, no spaces)`, huge: `the number at \`${shape[3]}\` is very large`, many: `the list at \`${shape[3]}\` has 60 rows` }[shape[1]]}. Everything else is the recorded normal response.`;
+  const named = /^(value|other) (\S+ \S+) (\S+)(?: = (.*))?$/.exec(id);
+  if (c.kind === 'shape-combined') s = `In the response of ${key}, ${(c.fields || []).length} fields are very long (text) or very large (number) at the same time, each list field in a different row: ${(c.fields || []).map((f) => `\`${f}\``).join(', ')}. Each change is the same as if only that field had been changed.`;
+  else if (shape) s = `In the response of ${shape[2]}, ${{ null: `the value at \`${shape[3]}\` is null (missing)`, long: `the text at \`${shape[3]}\` is very long (about 190 characters, no spaces)`, huge: `the number at \`${shape[3]}\` is very large`, many: `the list at \`${shape[3]}\` has 60 rows` }[shape[1]]}. Everything else is the recorded normal response.`;
+  else if (named) s = named[1] === 'value' ? `In the response of ${named[2]}, \`${named[3]}\` holds ${named[4]}: another value that the code of the page compares this field with.` : `In the response of ${named[2]}, \`${named[3]}\` holds a value that no comparison in the code of the page names.`;
+  else if (c.kind === 'click-then') {
+    const m = /^(.*) then (http500|pending|empty) (\S+ \S+)$/.exec(id);
+    const pathLabel = String(c.controlId || m?.[1] || id).replace(/^click:/, '').replace(/^click /, '');
+    // The label describes a path. It is not a list of executable selectors.
+    if (!acts.length) acts.push('click path ' + pathLabel);
+    key = c.followup?.key || m?.[3] || key;
+    const result = {http500:'fails with HTTP 500', pending:'never returns', empty:'returns an empty list'}[m?.[2]];
+    const observed = c.followup;
+    const step = observed && Number.isInteger(observed.step) ? ' at action ' + observed.step : '';
+    s = 'The user attempts the click path ' + pathLabel + '. ';
+    if (observed) {
+      const applied = Boolean(result && observed.key && observed.key === m[3] &&
+        observed.applied === true && Number.isInteger(observed.step) && observed.step > 0);
+      requestAtAction = {step: observed.step, applied};
+    }
+    if (!key || !result || (observed && !requestAtAction.applied)) {
+      s += 'The intended request change' + step + ' was not verified. Do not infer a product failure from this attempt.';
+    } else {
+      s += 'The request ' + key + step + (observed ? ' ' : ' is configured so that it ') + result + '.';
+    }
+  }
+  else if (c.kind === 'identity') s = `The page is opened by another account of the project ("${id.replace(/^as /, '')}") with the responses the backend gives that account.`;
+  else if (id === 'all http500') s = 'Every request of the page fails with HTTP 500 at the same time (the backend as a whole is down).';
+  else if (/^narrow (\d+)px$/.test(id)) s = `All requests return their recorded normal responses; the browser window is ${/^narrow (\d+)px$/.exec(id)[1]} px wide instead of 1440 px.`;
+  else if (/^url without /.test(id)) s = `The page is opened without the parameter \`${id.replace(/^url without /, '')}\` in its address.`;
+  else if (id === 'url unknown id') s = 'The page is opened for an object that does not exist (the number at the end of its address is replaced).';
   else if (empty) s = `The list \`${empty[2]}\` in the response of ${empty[1]} is empty (the request itself succeeds).`;
+  else if (c.mutation === 'timeout') s = c.timedOutAfter ? `The request ${key} never returns, and the time limit the page gave it (${c.timedOutAfter} ms) has passed.` : `The request ${key} never returns: the user is still waiting for it (the page set no time limit for it).`;
   else if (c.mutation === 'pending' || /^pending /.test(id)) s = `The request ${key || id.replace(/^pending /, '')} never returns: the user is still waiting for it.`;
   else if (/^http\d+/.test(c.mutation || '') || /^http\d+ /.test(id)) s = `The request ${key || id.replace(/^http\d+ /, '')} fails with HTTP ${(/http(\d+)/.exec(c.mutation || id) || [])[1]}.`;
   else if (p && p.set) s = `In the response of ${p.endpoint}, ${p.set.map((x) => `\`${x.path}\` is set to ${JSON.stringify(x.value)}`).join(', ')}.`;
@@ -55,8 +85,9 @@ function describe(c) {
   else if (p && p.body !== undefined) s = `The response of ${p.endpoint} is replaced by another body.`;
   else if (acts.length) s = 'All requests return their recorded normal responses.';
   else s = `Candidate "${id}".`;
-  if (acts.length) s += ` Then the user performs: ${acts.join('; ')}.`;
-  return { summary: s, endpoint: key || null, actions: acts, proposerNote: p && p.why ? p.why : null };
+  if (acts.length && c.kind !== 'click-then') s += ` Then the user performs: ${acts.join('; ')}.`;
+  if ((c.mockedWrites || []).length) s += ` Nothing was sent to the backend: the tool itself answered ${c.mockedWrites.join(', ')} with a synthetic success${c.commitEvidence?.syntheticId ? ' including a simulated identifier' : ''}, so content that depends on the real answer may be missing.`;
+  return { summary: s, requestAtAction, endpoint: key || null, actions: acts, proposerNote: p && p.why ? p.why : null };
 }
 
 const nodes = []; const causes = {}; let nStates = 0;
@@ -70,6 +101,7 @@ for (const run of String(opt.runs).split(',')) {
     if (!byPage.has(page)) byPage.set(page, { route: rep.route, shots: [], assertions: [], hasBase: false });
     const node = byPage.get(page);
     const rel = fs.existsSync(path.join(run, 'relations.json')) ? (JSON.parse(fs.readFileSync(path.join(run, 'relations.json'), 'utf8')).pages.find((p) => p.route === rep.route) || { findings: [] }).findings : [];
+    const pairs = require('./commit-evidence').pairs(rep.candidates || []);
     const cand = new Map((rep.candidates || []).map((c) => [c.id, c]));
     for (const s of rep.states) {
       const isBase = s.id === 'baseline';
@@ -81,7 +113,7 @@ for (const run of String(opt.runs).split(',')) {
       const file = `${page}--${lab}.png`;
       fs.copyFileSync(png, path.join(pagesDir, file));
       const html = path.join(run, page, `${s.id}.html`);
-      if (fs.existsSync(html)) fs.copyFileSync(html, path.join(pagesDir, `${page}--${lab}.html`));
+      if (!opt['images-only'] && fs.existsSync(html)) fs.copyFileSync(html, path.join(pagesDir, `${page}--${lab}.html`));
       node.shots.push({ file: `pages/${file}`, label: lab });
       if (isBase) { node.hasBase = true; continue; }
       nStates += 1;
@@ -98,10 +130,13 @@ for (const run of String(opt.runs).split(',')) {
           contentNewlyShown: [...new Set(from.flatMap((c) => c.units || []))].slice(0, 12).map(unitText),
           contentNoLongerShown: [...new Set(from.flatMap((c) => c.lost || []))].slice(0, 12).map(unitText),
           messagesOnScreen: s.toasts || [],
+          ...(pairs.has(first.id) ? { sameFormComparison: pairs.get(first.id) } : {}),
+          ...(d.requestAtAction ? { requestAtAction: d.requestAtAction } : {}),
+          ...(first.commitEvidence ? { submit: first.commitEvidence } : {}),
           actionErrors: s.actionErrors || [],
         },
         intendedTarget: reached.length ? reached.map((r) => `${unitText(r.target.split(/\s+/)[0])}: ${r.reached ? 'visible' : 'NOT visible'}`) : [],
-        programFindings: (s.problems || []).map((p) => `${p.check}: ${p.detail}`).concat(rel.filter((f) => f.state === s.id).map((f) => `${f.relation}: ${f.note} (${f.candidates.join(', ')})`)),
+        programFindings: (s.problems || []).map((p) => `${p.check}: ${p.detail}`).concat(require('./task-impact').forState(rel, s.id)),
       };
     }
   }
@@ -118,7 +153,7 @@ const pdir = path.join(runDir, 'transition-packets');
 for (const f of fs.readdirSync(pdir)) {
   const p = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8'));
   const to = p.imagesToInspect[p.imagesToInspect.length - 1];
-  p.frozenPages = p.imagesToInspect.map((x) => x.replace(/\.png$/, '.html')).filter((x) => fs.existsSync(path.join(out, 'preview', x)));
+  p.frozenPages = opt['images-only'] ? [] : p.imagesToInspect.map((x) => x.replace(/\.png$/, '.html')).filter((x) => fs.existsSync(path.join(out, 'preview', x)));
   if (!opt['no-cause'] && causes[to]) {
     p.cause = causes[to];
     p.instructions.push(

@@ -33,7 +33,7 @@
 //
 // Usage: node block-graph.js --root <repo> --pages '{"/route":"src/views/x.vue"}' --inventory inv.json
 //                            --baseline <endpoints/report.json> --state blocks.json --out <candidates.json>
-//                            [--report <report.json of the level rendered last>] [--max 25] [--depth 4]
+//                            [--report <report.json of the level rendered last>] [--max 0] [--depth 4]
 //                            [--flow flow.json (API functions)] [--run <recording dir>] [--click-all]
 // Writes the candidates of the next level (an empty object per page when there is nothing left to click).
 
@@ -515,7 +515,7 @@ function buildPage(root, route, file, inv, marks, flow, seeds) {
         }
       }
       const predicted = [...new Set(edges.map((e) => e.block))];
-      buttons.push({ id: `b${buttons.length + 1}`, type: p.label ? 'button' : 'icon button', action, label, file: f, registryOnly: files.registryOnly.has(f), line: p.line, handler: p.handler || p.expr, handlerFound: found, loose: eff.loose, opaque: eff.opaque, opaqueWhy: [...new Set(eff.why)], viaProperty: [...via], inside: holders.length ? holders[0].id : null, predicted, edges, dropped, called: [...called] });
+      buttons.push({ id: `b${buttons.length + 1}`, type: p.label ? 'button' : 'icon button', action, ...(mk?.hoverBefore ? { hoverBefore: mk.hoverBefore } : {}), label, file: f, registryOnly: files.registryOnly.has(f), line: p.line, handler: p.handler || p.expr, handlerFound: found, loose: eff.loose, opaque: eff.opaque, opaqueWhy: [...new Set(eff.why)], viaProperty: [...via], inside: holders.length ? holders[0].id : null, predicted, edges, dropped, called: [...called], writes: [...eff.assigned], closes: [...new Set(eff.writes.filter((w) => w.value === false).map((w) => w.name))], apis: [...new Set(eff.ranges.map((r) => flow?.api?.[r.file]?.[r.fn.name]).filter(Boolean))] });
     }
   }
   // a marked button that cannot be clicked must not be replaced by another button that happens to carry the same text
@@ -538,7 +538,7 @@ function buildPage(root, route, file, inv, marks, flow, seeds) {
 
 // ---- dynamic part ------------------------------------------------------------------------------------------
 
-function ingest(page, report) {
+function ingest(page, report, retryRow = false) {
   const byCid = new Map(Object.values(page.paths).map((p) => [p.cid, p]));
   const hung = new Set();
   for (const st of report.states || []) if ((st.problems || []).some((x) => x.check === 'unresponsive')) for (const f of st.from || []) hung.add(f);
@@ -557,6 +557,14 @@ function ingest(page, report) {
     p.fresh = p.shown.filter((u) => !prefixShown.has(u) && !(p.seed && (page.dataShown || []).includes(u)));
     p.outcome = c.outcome;
     p.status = hung.has(c.id) ? 'unresponsive' : (c.actionErrors || []).length ? 'not-clickable' : 'ok';
+    // Only try a different row after a completed row action displayed a message
+    // instead of the planned confirmation. Do not repeat a submitted request.
+    if (retryRow && report.stable && p.level === 1 && !p.parent && !p.seed && !p.change &&
+        p.status === 'not-clickable' && c.actionErrors?.length === 1 && !c.mockedWrites?.length &&
+        stepOf(p.keys.at(-1)) && p.fresh.some(u => page.kinds[u] === 'message') &&
+        c.actionErrors[0].startsWith(JSON.stringify(p.actions.at(-1)) + ': TimeoutError:')) {
+      p.confirmUnreached = true;
+    }
     if (p.status !== 'ok') { p.error = (c.actionErrors || [])[0] ? String(c.actionErrors[0]).split(': ').slice(-1)[0].slice(0, 80) : 'page stopped responding'; continue; }
     for (const u of p.fresh) if (!page.reach[u]) page.reach[u] = p.id;
   }
@@ -566,18 +574,30 @@ const PLAIN = { select: false, steps: [], respond: [], change: null, fallback: [
 const stepOf = (key) => CONFIRM.find((c) => c.key === key);
 const variantLabel = (v) => [...v.respond.map((r) => `${r.endpoint} -> ${r.status}${r.note ? ` with ${r.note}` : ''}`), ...(v.change ? [v.change.rowField ? `row ${v.change.rowField.field} = ${JSON.stringify(v.change.rowField.value)}` : `${v.change.endpoint} -> ${v.change.status}`] : [])].join(', ');
 
-function nextLevel(page, inv, max, depth, clickAll) {
+function nextLevel(page, inv, max, depth, clickAll, retryRow = false) {
   const byId = new Map(inv.map((u) => [u.id, u]));
   const level = page.level + 1;
   const out = [];
   page.skipped = page.skipped || {};
   // one click path: the path so far, then (a ticked row), the button, (the answers to confirmation boxes); mocked answers ride along
-  const add = (parent, button, variant, synthetic, seed) => {
+  const add = (parent, button, variant, synthetic, seed, second = false) => {
     if (out.length >= max) return;
     const pp = parent ? page.paths[parent] : null;
     const { useFallback, ...v } = variant || PLAIN;
     if (pp && pp.keys.includes(synthetic ? synthetic.key : button.id)) return; // never the same button twice on one path
-    const mine = [...(v.select ? [SELECT.action] : []), synthetic ? { click: synthetic.selector } : button.action, ...v.steps.map((k) => ({ click: stepOf(k).selector }))];
+    const reveal = !synthetic && button.hoverBefore
+      ? [{ hover: `[data-uxb~="${button.hoverBefore}"]:visible:not([disabled]):not(.is-disabled):not([aria-disabled="true"])` }] : [];
+    const mine = [...(v.select ? [SELECT.action] : []), ...reveal, synthetic ? { click: synthetic.selector } : button.action, ...v.steps.map((k) => ({ click: stepOf(k).selector }))];
+    if (second) {
+      // Keep the selector local to a second table row. A page-wide text fallback
+      // could silently target the first item again.
+      if (v.select) {
+        mine[0] = { click: '.el-table__body tbody > tr:nth-child(2) .el-table-column--selection .el-checkbox:visible, .ant-table-tbody > tr:nth-child(2) .ant-table-selection-column .ant-checkbox-wrapper:visible' };
+      } else {
+        if (!button.action.click?.startsWith('[data-uxb') || reveal.length) return;
+        mine[0] = { click: 'tbody > tr:nth-child(2) ' + button.action.click + ':visible' };
+      }
+    }
     const respond = [...(pp ? pp.respond || [] : []), ...v.respond, ...(useFallback ? v.fallback || [] : [])];
     // the candidate format allows one change of a recorded response: the one the path starts from wins
     const start = (pp ? pp.change : null) || (seed ? seed.change : null);
@@ -589,6 +609,7 @@ function nextLevel(page, inv, max, depth, clickAll) {
     const id = `p${Object.keys(page.paths).length + 1}`;
     const label = synthetic ? synthetic.label : button.label;
     const labels = [...(pp ? pp.labels : seed ? [seed.label] : []), ...(v.select ? [SELECT.label] : []), label, ...v.steps.map((k) => stepOf(k).label)];
+    if (second) labels[0] = v.select ? '(tick the second row)' : labels[0] + ' (second row)';
     const where = synthetic ? 'confirmation box' : `${button.file}:${button.line}`;
     const extra = variantLabel({ ...v, respond: respond.slice(pp ? (pp.respond || []).length : 0) });
     const p = { id, cid: `click ${labels.map((l) => `"${l}"`).join(' > ')} ${where}${extra ? ` [${extra}]` : ''}`, parent: parent || null, level, button: synthetic ? synthetic.key : button.id, variant: JSON.stringify(v),
@@ -646,13 +667,36 @@ function nextLevel(page, inv, max, depth, clickAll) {
       if ((b.edges || []).some((e) => JSON.stringify(e.variant) === q.variant && !known.has(e.block))) add(q.parent, b, { ...v, useFallback: true }, null, q.seed && !q.parent ? { block: q.seed, change: q.change, label: q.labels[0] } : null);
     }
   }
+  if (retryRow && level === 2 && level <= depth) {
+    for (const f of Object.values(page.paths).filter(p => p.confirmUnreached)) {
+      const b = page.buttons.find(x => x.id === f.button);
+      if (!b || !(page.selectable || []).includes(b.file) || b.hoverBefore) continue;
+      const v = JSON.parse(f.variant);
+      if (!v || v.steps.length !== 1 || v.change || f.actions.length !== (v.select ? 3 : 2)) continue;
+      add(null, b, v, null, null, true);
+      f.retriedRow = true;
+    }
+  }
   // A button that could not be clicked on a page with a tickable table probably needs a selected row
   // (a toolbar "Delete selected" is disabled until then): tick the first row, then click it again.
   if (level >= 2 && level <= depth) {
-    for (const f of Object.values(page.paths).filter((p) => p.level === level - 1 && p.status === 'not-clickable' && !p.keys.includes(SELECT.key))) {
+    for (const f of Object.values(page.paths).filter((p) => p.level === level - 1 && p.status === 'not-clickable' && !p.retriedRow && !p.keys.includes(SELECT.key))) {
       const b = page.buttons.find((x) => x.id === f.button);
       if (b && (page.selectable || []).includes(b.file)) add(f.parent, b, { ...JSON.parse(f.variant || JSON.stringify(PLAIN)), select: true });
     }
+  }
+  // Two different parent controls can have the same label and open the
+  // same final button. Name each colliding path before candidates, faults
+  // and references are exported. Preserve all existing unique descriptions.
+  const taken = new Set(), collisions = new Set();
+  for (const { cid } of Object.values(page.paths)) {
+    if (taken.has(cid)) collisions.add(cid);
+    taken.add(cid);
+  }
+  for (const p of out) {
+    if (!collisions.has(p.cid)) continue;
+    do { p.cid += ' [path ' + p.id + ']'; } while (taken.has(p.cid));
+    taken.add(p.cid);
   }
   page.level = level;
   return out;
@@ -689,17 +733,35 @@ function main() {
   const marks = JSON.parse(fs.readFileSync(arg('inventory'), 'utf8'));
   const inv = marks.units;
   const stateFile = arg('state');
-  const max = Number(arg('max')) || 25;
+  const cap = Number(arg('max') ?? 0);
+  if (!Number.isSafeInteger(cap) || cap < 0) throw new Error('--max must be a nonnegative integer');
+  const max = cap === 0 ? Infinity : cap;
   const depth = Number(arg('depth')) || 4;
-  let state = fs.existsSync(stateFile) && arg('report') ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null;
+  let state = stateFile && fs.existsSync(stateFile) && arg('report') ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null;
   if (!state) {
-    state = { pages: {} };
+    // The source graph depends on the recording and static analysis only.
+    // Runtime reachability must still be computed from the completed browser runs.
+    const prepared = arg('prepared');
+    if (prepared) {
+      state = JSON.parse(fs.readFileSync(prepared, 'utf8'));
+      if (JSON.stringify(state.inputs) !== JSON.stringify({ root, pages }))
+        throw Error('Prepared graph does not match the selected project and routes');
+      delete state.inputs;
+    } else {
+      state = { pages: {} };
+      const flow = arg('flow') && fs.existsSync(arg('flow')) ? JSON.parse(fs.readFileSync(arg('flow'), 'utf8')) : null;
+      const seedsOf = {};
+      if (arg('run')) for (const d of fs.readdirSync(arg('run'))) { const rf = path.join(arg('run'), d, 'report.json'); const sf = path.join(arg('run'), d, 'seeds.json'); if (fs.existsSync(rf) && fs.existsSync(sf)) seedsOf[JSON.parse(fs.readFileSync(rf, 'utf8')).route] = JSON.parse(fs.readFileSync(sf, 'utf8')); }
+      for (const [route, file] of Object.entries(pages)) {
+        state.pages[route] = buildPage(root, route, file, inv, marks, flow, seedsOf[route]);
+      }
+      if (arg('prepare')) {
+        fs.writeFileSync(arg('prepare'), JSON.stringify({ ...state, inputs: { root, pages } }), { mode: 0o600 });
+        return;
+      }
+    }
     const baseline = JSON.parse(fs.readFileSync(arg('baseline'), 'utf8'));
-    const flow = arg('flow') && fs.existsSync(arg('flow')) ? JSON.parse(fs.readFileSync(arg('flow'), 'utf8')) : null;
-    const seedsOf = {};
-    if (arg('run')) for (const d of fs.readdirSync(arg('run'))) { const rf = path.join(arg('run'), d, 'report.json'); const sf = path.join(arg('run'), d, 'seeds.json'); if (fs.existsSync(rf) && fs.existsSync(sf)) seedsOf[JSON.parse(fs.readFileSync(rf, 'utf8')).route] = JSON.parse(fs.readFileSync(sf, 'utf8')); }
-    for (const [route, file] of Object.entries(pages)) {
-      state.pages[route] = buildPage(root, route, file, inv, marks, flow, seedsOf[route]);
+    for (const route of Object.keys(pages)) {
       const pg = state.pages[route];
       pg.baseline = ((baseline.find((p) => p.route === route) || {}).baselineUnits || []);
       // what the data checklist already brought on screen, and by which change (so that a click can start from it)
@@ -716,11 +778,11 @@ function main() {
       }
     }
   }
-  if (arg('report')) { const rep = JSON.parse(fs.readFileSync(arg('report'), 'utf8')); for (const r of rep) if (state.pages[r.route]) ingest(state.pages[r.route], r); }
+  if (arg('report')) { const rep = JSON.parse(fs.readFileSync(arg('report'), 'utf8')); for (const r of rep) if (state.pages[r.route]) ingest(state.pages[r.route], r, process.argv.includes('--retry-confirm-row')); }
   const out = {}; let n = 0;
   const summary = { level: 0, buttons: 0, paths: 0, clicked: 0, notClickable: 0, predicted: 0, confirmedPredicted: 0, unconfirmed: 0, notTested: 0, alreadyShown: 0, confirmedNotPredicted: 0, blocksReached: 0, longestPath: 0, buttonsNotClicked: 0, dropped: 0, byClass: {} };
   for (const [route, page] of Object.entries(state.pages)) {
-    const cands = nextLevel(page, inv, max, depth, process.argv.includes('--click-all'));
+    const cands = nextLevel(page, inv, max, depth, process.argv.includes('--click-all'), process.argv.includes('--retry-confirm-row'));
     out[route] = cands.map((p) => ({ id: p.cid, source: 'click', kind: 'click', why: `click path from the block graph, level ${p.level}: ${p.labels.join(' > ')}`, ...(p.change || {}), actions: p.actions, ...(p.respond.length ? { respond: p.respond } : {}) }));
     n += cands.length;
     page.edges = edgesOf(page);
@@ -745,5 +807,5 @@ function main() {
   console.log(`level ${summary.level}: ${n} click paths to run | so far: ${summary.clicked} clicked, ${summary.notClickable} not clickable, ${summary.buttonsNotClicked} buttons not clicked (nothing new expected), ${summary.blocksReached} blocks reached; predicted edges ${summary.predicted} (confirmed ${summary.confirmedPredicted}, unconfirmed ${summary.unconfirmed}, not tested ${summary.notTested}, already on screen ${summary.alreadyShown}); confirmed by class: ${cls || '-'}; dropped as impossible ${summary.dropped}; edges found only by running ${summary.confirmedNotPredicted}`);
 }
 
-module.exports = { buildPage, readPaths, nextLevel, edgesOf, needsOf, contextOf };
+module.exports = { ingest, buildPage, readPaths, nextLevel, edgesOf, needsOf, contextOf };
 if (require.main === module) main();

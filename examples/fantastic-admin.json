@@ -1,0 +1,15 @@
+{
+  "name": "fantastic-admin",
+  "root": "../../testset/_survey/fantastic-admin/apps/example",
+  "base": "http://127.0.0.1:5343/#",
+  "login": {
+    "url": "http://127.0.0.1:5343/#/login",
+    "steps": [{ "click": "button:text-is(\"admin\")" }],
+    "wait": 4000
+  },
+  "pages": {
+    "/standard_module_example": "src/views/standard_module_example/list.vue",
+    "/standard_module_example/detail/1": "src/views/standard_module_example/detail.vue",
+    "/fake_example": "src/views/fake_example/index.vue"
+  }
+}

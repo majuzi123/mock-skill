@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+require('./project-temp');
+
 // Screenshot similarity between rendered page states.
 //
 // Each screenshot is cut into CELL x CELL pixel cells. A cell is described by its mean colour and

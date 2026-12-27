@@ -14,6 +14,13 @@ import pytest
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = SKILL_ROOT / "scripts"
+
+sys.path.insert(0, str(SKILL_ROOT))
+from scripts.project_temp import configure_temp
+
+configure_temp()
+
+
 def tiny_png() -> bytes:
     from PIL import Image
     buffer = io.BytesIO()

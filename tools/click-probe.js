@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+require('./project-temp');
+
 // Click probe: which response fields reach the screen only after a click.
 // Every string field (and large number) of the first row of each recorded response is replaced by a
 // unique marker. The page is opened once per click of the click list; the markers visible before the
@@ -13,11 +15,14 @@
 //     probe must never write to a real backend.
 //
 // Usage: node click-probe.js --config <project.json> --root <repo> --graph <graph.json> --run <dir with <page>/seeds.json>
-//                            [--flow flow.json] [--max 15] --out probe.json
+//                            [--flow flow.json] [--max 0] [--jobs 8] --out probe.json
+// Pages are probed side by side (--jobs page opens at a time); the clicks of one page stay one after another,
+// because clicking stops as soon as every marked field of the page has been seen.
 
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
+const { queue, network, observe, settlePage, probeEntry } = require('./render-control');
 const { pointsOfFile } = require('./points');
 
 function arg(name) { const a = process.argv; const i = a.indexOf(`--${name}`); return i >= 0 ? a[i + 1] : null; }
@@ -72,28 +77,52 @@ function mark(body, key, table, trusted, skipKeys) {
   return copy;
 }
 
+// An empty reference cannot establish absence. A redirected login page can
+// also contain common layout blocks, so check the recorded destination.
+function validReference(ref, recorded) {
+  if (!ref.ok || !ref.unitsBefore?.length) return false;
+  if (recorded.finalUrl && ref.finalUrl !== recorded.finalUrl) return false;
+  return !recorded.baselineUnits?.length || recorded.baselineUnits.some(u => ref.unitsBefore.includes(u));
+}
+
 async function main() {
   const cfg = JSON.parse(fs.readFileSync(arg('config'), 'utf8'));
   const root = path.resolve(arg('root'));
   const graph = JSON.parse(fs.readFileSync(arg('graph'), 'utf8'));
   const run = path.resolve(arg('run'));
-  const max = Number(arg('max')) || 15;
-  const isApi = (req) => ['xhr', 'fetch'].includes(req.resourceType()) && !/\.(js|ts|vue|css|map|svg|png|json5?)(\?|$)/.test(new URL(req.url()).pathname.replace(/\.json$/, cfg.jsonIsApi ? '' : '.json')) && !/sockjs|__vite|hot-update/.test(req.url());
+  const cap = Number(arg('max') ?? 0);
+  if (!Number.isSafeInteger(cap) || cap < 0) throw new Error('--max must be a nonnegative integer');
+  const max = cap === 0 ? Infinity : cap;
+  const isApi = (req) => ['xhr', 'fetch'].includes(req.resourceType()) && !/\.(js|ts|vue|css|map|svg|png|json5?|woff2?|ttf|eot|otf|ico|gif|jpe?g|webp)(\?|$)/.test(new URL(req.url()).pathname.replace(/\.json$/, cfg.jsonIsApi ? '' : '.json')) && !/sockjs|__vite|hot-update/.test(req.url());
   const keyOf = (req) => `${req.method()} ${new URL(req.url()).pathname}`;
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || 'chrome', headless: true });
   let storageState;
-  const newContext = async () => {
-    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, storageState });
+  const newContext = async (replay = false) => {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, storageState, ...(replay ? { serviceWorkers:'block' } : {}) });
     // the error / warning layer a dev server draws over the page is not part of the product and must not catch clicks
     await ctx.addInitScript(() => {
       const hide = () => { if (!document.documentElement || document.getElementById('__ux_no_dev_overlay')) return; const st = document.createElement('style'); st.id = '__ux_no_dev_overlay'; st.textContent = '#webpack-dev-server-client-overlay, #rspack-dev-server-client-overlay, vite-error-overlay, vite-plugin-checker-error-overlay { display: none !important; pointer-events: none !important; }'; document.documentElement.appendChild(st); };
       hide(); document.addEventListener('DOMContentLoaded', hide);
     });
     const stubs = cfg.stubs || {};
-    await ctx.route('**/*', async (r) => { const req = r.request(); const k = keyOf(req); if (isApi(req) && stubs[k] !== undefined) return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stubs[k]) }); return r.fallback(); });
+    await ctx.route('**/*', async (r) => {
+      const req = r.request(), k = keyOf(req);
+      if (isApi(req) && stubs[k] !== undefined)
+        return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stubs[k]) });
+      if (replay && !['GET', 'HEAD', 'OPTIONS'].includes(req.method())) return r.abort('blockedbyclient');
+      return r.fallback();
+    });
     return ctx;
   };
-  if (cfg.login) {
+  const { sessionPath, readSession } = require('./session-cache');
+  const routes = Object.keys(graph.pages);
+  const cache = process.argv.includes('--fast') && !process.argv.includes('--verify-all') &&
+    routes.length === 1 && arg('inventory') && arg('cache-dir');
+  storageState = readSession(sessionPath(cache, cfg, true));
+  let fromRecord = !!storageState;
+  const login = async () => {
+    fromRecord = false;
+    storageState = undefined;
     const context = await newContext(); const p = await context.newPage();
     await p.goto(cfg.login.url, { waitUntil: 'networkidle' }).catch(() => {});
     for (const step of cfg.login.steps || []) {
@@ -104,7 +133,8 @@ async function main() {
     }
     await p.waitForTimeout(cfg.login.wait || 2500);
     storageState = await context.storageState(); await context.close();
-  }
+  };
+  if (cfg.login && !fromRecord) await login();
   const seedDirs = {};
   for (const d of fs.readdirSync(run)) { const rf = path.join(run, d, 'report.json'); const sf = path.join(run, d, 'seeds.json'); if (fs.existsSync(rf) && fs.existsSync(sf)) seedDirs[JSON.parse(fs.readFileSync(rf, 'utf8')).route] = sf; }
 
@@ -112,6 +142,9 @@ async function main() {
   // only the remaining fields are marked, and clicking stops as soon as every marked field has been seen.
   // --verify-all marks every field and tries every click (slower; gives the numbers for checking the static analysis).
   const verifyAll = process.argv.includes('--verify-all');
+  const fast = process.argv.includes('--fast') && !verifyAll;
+  const adaptive = fast && cfg.adaptiveWait !== false;
+  const targets = ':is(button, a, [role=button], li, .link-type, span, i):visible';
   const flowIn = arg('flow') ? JSON.parse(fs.readFileSync(arg('flow'), 'utf8')) : null;
   const trustedOf = (route) => {
     const t = new Set();
@@ -121,8 +154,9 @@ async function main() {
   const out = {};
   const seenOn = {};
   for (const sf of Object.values(seedDirs)) for (const key of Object.keys(JSON.parse(fs.readFileSync(sf, 'utf8')))) seenOn[key] = (seenOn[key] || 0) + 1;
-  for (const [route, pg] of Object.entries(graph.pages)) {
-    if (!seedDirs[route]) continue;
+  const slots = queue(Math.max(1, Number(arg('jobs')) || 8));
+  const probePage = async ([route, pg]) => {
+    if (!seedDirs[route]) return;
     const seeds = JSON.parse(fs.readFileSync(seedDirs[route], 'utf8'));
     let table = new Map(); let bodies = {}; let markedKeys = new Set();
     const trusted = trustedOf(route);
@@ -141,8 +175,8 @@ async function main() {
     }
     const invUnits = arg('inventory') ? JSON.parse(fs.readFileSync(arg('inventory'), 'utf8')).units : [];
     const textUnits = invUnits.filter((u) => u.observable === 'text' && u.text && u.text.length >= 2 && pg.components.includes(u.file));
-    const openOnce = async (click) => {
-      const context = await newContext(); const page = await context.newPage();
+    const openOnce = (click) => slots.run(async () => {
+      const context = await newContext(true); const page = await context.newPage();
       const extra = []; const blocked = [];
       await page.route('**/*', async (r) => {
         const req = r.request(); if (!isApi(req)) return r.fallback();
@@ -158,44 +192,71 @@ async function main() {
       // a marked or clicked page can end in an endless loop and never answer: give every open a hard limit
       let timer; const limit = new Promise((resolve) => { timer = setTimeout(() => resolve('hung'), 60000); });
       const work = (async () => {
-      try {
-        await page.goto(cfg.base + route, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
-        await page.waitForTimeout(cfg.settle || 1200);
-        const before = await page.evaluate(scanInPage, OVERLAY);
-        res.before = before.found; res.unitsBefore = before.units; res.textBefore = before.text;
-        if (click) {
-          const esc = click.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const re = new RegExp(`^\\s*${/^[一-龥]{2}$/.test(click.label) ? `${esc[0]}\\s*${esc[1]}` : esc.replace(/\s+/g, '\\s*')}\\s*$`);
-          const n0 = extra.length + blocked.length;
-          const target = page.locator(':is(button, a, [role=button], li, .link-type, span, i):visible').filter({ hasText: re }).first();
-          await target.click({ timeout: 3000 });
-          await page.waitForTimeout(900);
-          const after = await page.evaluate(scanInPage, OVERLAY);
-          res.after = after.found; res.overlays = after.overlays - before.overlays; res.unitsAfter = after.units; res.textAfter = after.text;
-          res.requests = [...extra, ...blocked].slice(n0);
-        }
-      } catch (e) { res.ok = false; res.error = String(e).split('\n')[0].slice(0, 120); }
+        try {
+          const idle = network(page);
+          if (adaptive) await observe(page);
+          await page.goto(cfg.base + route, { waitUntil: 'domcontentloaded', timeout: 45000 });
+          await settlePage(page, idle, cfg, { adaptive, probe: true });
+          res.finalUrl = page.url();
+          const before = await page.evaluate(scanInPage, OVERLAY);
+          res.before = before.found; res.unitsBefore = before.units; res.textBefore = before.text;
+          if (fast && !click && table.size) {
+            res.available = await page.locator(targets).evaluateAll((els) => els
+              .filter((el) => !el.closest(':disabled,[aria-disabled=true]'))
+              .map((el) => el.textContent.replace(/\s+/g, '')));
+          }
+          if (click) {
+            const esc = click.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const re = new RegExp(`^\\s*${/^[一-龥]{2}$/.test(click.label) ? `${esc[0]}\\s*${esc[1]}` : esc.replace(/\s+/g, '\\s*')}\\s*$`);
+            const n0 = extra.length + blocked.length;
+            const target = page.locator(targets).filter({ hasText: re }).first();
+            await target.click({ timeout: 3000 });
+            await settlePage(page, idle, cfg, { adaptive, probe: true, action: true });
+            const after = await page.evaluate(scanInPage, OVERLAY);
+            res.after = after.found; res.overlays = after.overlays - before.overlays; res.unitsAfter = after.units; res.textAfter = after.text;
+            res.requests = [...extra, ...blocked].slice(n0);
+          }
+        } catch (e) { res.ok = false; res.error = String(e).split('\n')[0].slice(0, 120); }
       })();
       if (await Promise.race([work, limit]) === 'hung') { res.ok = false; res.error = 'page stopped responding'; }
       clearTimeout(timer);
-      await Promise.race([context.close().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5000))]);
+      const closeLimit = new Promise((resolve) => { timer = setTimeout(resolve, 5000); });
+      await Promise.race([context.setOffline(true).then(() => context.close()), closeLimit]);
+      clearTimeout(timer);
       return res;
-    };
+    });
     // self-check: the marked page must still show the content blocks of the unmarked page. If it does not,
     // retry without marking identifier-like fields; if it still does not, the page is reported as not healthy
     // and nobody may conclude "this field is not shown" from it.
-    build('plain'); const ref = await openOnce(null); const refUnits = ref.unitsBefore || [];
-    const healthyOf = (b) => b.ok && refUnits.filter((u) => !(b.unitsBefore || []).includes(u)).length <= Math.floor(refUnits.length * 0.1);
+    build('plain');
+    let ref = await openOnce(null);
+    const observed = JSON.parse(fs.readFileSync(path.join(path.dirname(seedDirs[route]), 'report.json'), 'utf8'));
+    if (fromRecord) {
+      if (!observed.stable || !observed.baselineUnits?.length || !validReference(ref, observed)) {
+        console.log('recorded login could not reproduce the reference page; logging in again');
+        await login();
+        ref = await openOnce(null);
+      } else console.log('verified recorded login on reference page');
+    }
+    const referenceOK = validReference(ref, observed);
+    const refUnits = ref.unitsBefore || [];
+    const healthyOf = (b) => b.ok && b.finalUrl === ref.finalUrl && refUnits.filter((u) => !(b.unitsBefore || []).includes(u)).length <= Math.floor(refUnits.length * 0.1);
     build('all'); let base = await openOnce(null); let marking = 'all text fields';
-    if (!healthyOf(base)) { build('all', ID_LIKE); base = await openOnce(null); marking = 'text fields except identifier-like ones'; }
-    const healthy = healthyOf(base);
+    if (referenceOK && !healthyOf(base)) { build('all', ID_LIKE); base = await openOnce(null); marking = 'text fields except identifier-like ones'; }
+    const healthy = referenceOK && healthyOf(base);
     console.log(`${route}  marked ${table.size} fields (${marking}); page healthy=${healthy} (${(base.unitsBefore || []).length} of ${refUnits.length} blocks of the unmarked page)`);
     const baseSet = new Set((base.before || []).map((x) => x.marker));
     const results = [];
     const open = new Set([...table.values()].filter((f) => !(base.before || []).some((x) => table.get(x.marker) === f)));
     let skippedClicks = 0;
-    for (const c of healthy ? clicks.slice(0, max) : []) {
+    const filtered = [];
+    const eligible = fast ? clicks.filter((c) => {
+      const reason = !probeEntry(c) ? 'low-yield' :
+        base.available && !base.available.includes(c.label.replace(/\s+/g, '')) ? 'unavailable' : null;
+      if (reason) filtered.push({ ...c, reason });
+      return !reason;
+    }) : clicks;
+    for (const c of healthy ? eligible.slice(0, max) : []) {
       if (!verifyAll && open.size === 0) { skippedClicks += 1; continue; }
       const r = await openOnce(c);
       const fresh = new Map();
@@ -209,8 +270,11 @@ async function main() {
       results.push({ ...c, ok: r.ok, error: r.error, opensOverlay: (r.overlays || 0) > 0, requests: r.requests || [], unitsShown, newFields: [...fresh.values()] });
       console.log(`${route}  [${c.label}] ${r.ok ? `overlay=${(r.overlays || 0) > 0} new fields=${fresh.size} requests=${(r.requests || []).length}` : `FAILED ${r.error}`}`);
     }
-    out[route] = { unitsAtStart: base.unitsBefore || [], trusted: trusted ? trusted.size : 0, skippedClicks, healthy, marking, marked: table.size, markedFields: [...new Set(table.values())].sort(), startFields: Object.values((base.before || []).reduce((m, x) => { const k = table.get(x.marker); const o = m[k] || (m[k] = { field: k, units: [], files: [] }); o.units = [...new Set([...o.units, ...x.units])]; o.files = [...new Set([...o.files, ...x.files])]; return m; }, {})), baseOk: base.ok, visibleAtStart: [...new Set((base.before || []).map((x) => table.get(x.marker)))].sort(), clicksFound: clicks.length, clicks: results };
-  }
+    out[route] = { unitsAtStart: base.unitsBefore || [], trusted: trusted ? trusted.size : 0, skippedClicks, filtered, healthy, marking, marked: table.size, markedFields: [...new Set(table.values())].sort(), startFields: Object.values((base.before || []).reduce((m, x) => { const k = table.get(x.marker); const o = m[k] || (m[k] = { field: k, units: [], files: [] }); o.units = [...new Set([...o.units, ...x.units])]; o.files = [...new Set([...o.files, ...x.files])]; return m; }, {})), baseOk: base.ok, visibleAtStart: [...new Set((base.before || []).map((x) => table.get(x.marker)))].sort(), clicksFound: clicks.length, clicks: results };
+  };
+  await Promise.all(Object.entries(graph.pages).map(probePage));
+  // pages finish in any order: the result lists them in the order of the graph
+  for (const route of Object.keys(graph.pages)) if (out[route]) { const v = out[route]; delete out[route]; out[route] = v; }
   await browser.close();
 
   // compare with the links that could not be checked on the initial page
@@ -260,4 +324,5 @@ async function main() {
   if (summary) console.log(JSON.stringify({ traced: summary.traced, afterEvent: summary.afterEvent, nameOnly: summary.nameOnly }));
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+module.exports = { validReference };
+if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });

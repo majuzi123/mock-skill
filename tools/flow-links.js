@@ -112,7 +112,7 @@ const add = (p, k) => (p ? `${p}.${k}` : k);
 
 function main() {
   const root = path.resolve(arg('root'));
-  const graph = JSON.parse(fs.readFileSync(arg('graph'), 'utf8'));
+  const graph = process.argv.includes('--source-only') ? { components: {} } : JSON.parse(fs.readFileSync(arg('graph'), 'utf8'));
   const run = arg('run') ? path.resolve(arg('run')) : null;
   const files = listSrc(root, 'src');
   const exists = new Set(files);
