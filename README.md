@@ -107,23 +107,6 @@ python3 /Users/egbert/.codex/skills/.system/skill-creator/scripts/quick_validate
 - 正向链路：plan -> audit -> audit --final --rescan，包含 review packet、全 pass 结果提交、组件布局/交互逻辑/样式依赖/复现门禁。
 - 负向测试覆盖：删 PNG、删分支归属、删外链出口、快照加外链、快照加回 script、断言 `ok=false`、宋体、字体探针空、synthetic 30%、liveCheck 只有 status、少写 `imagesInspected`、少写规则、`proven` 只写源码不写截图、删 `PLAN.md`、审查未完成、组件布局审计失败、复现门禁失败、未知 evidenceRoot、blocked 缺证据、样式依赖未登记 productDefects。
 
-## 真实站点只读试点
-
-- 项目：Hoppscotch（Vue 3 前端 + NestJS 后端）
-- 源码：`github.com/hoppscotch/hoppscotch`，commit `f690151`
-- 线上站：`https://hoppscotch.io`
-- 完成：S0 锁范围、S1 Playwright 真机打开、S2 盘点、S6b 线上证据、S8 审查包生成
-- 盘点：20 个页面、60 个模板条件、22 个点击/链接；生成 20 nodes、22 actions、2 packets、21 evidence cards
-- 门禁：缺 specs、分支无归属、点击未识别时按预期退出非 0，并给出可定位 ID
-- 试点发现并修复：`v-if="protocol === 'ws'"` 内嵌引号表达式被旧正则截断；修复后 60 个条件全部保留完整表达式
-- 注意：Hoppscotch 试点只完成了“只读线上采集 + 冷冻 DOM 快照”的序列化验证，**不是 S6 的 mock 驱动真实前端渲染**。完整 monorepo mock 需要 pnpm 安装、环境变量和 GraphQL/REST 契约夹具，本次未完成。
-- S6 mock 能力另有独立验证：`/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/mock-demo/preview`，三个场景分别渲染出“正常 / 空列表 / 失败”状态，PNG 哈希不同、快照只含各自状态文案。
-
-试点证据与报告：
-
-- `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/trial-report.md`
-- `/Users/egbert/Documents/Codex/2026-10-17/new-chat/h5-trial/hoppscotch/preview/run/interaction-path-review.html`
-
 ## 从功能图规划单页面多步交互
 
 用 `python3 main.py functions --root <项目目录> --stage graph --out <输出目录>` 直接从源码生成 `functional/GRAPH.md`，无需手写业务契约。去掉 `--stage graph` 可继续规划同一页面内的跨功能假设，按需展开到具体状态、按钮和 Mock。支持只读源码建图、复用旧实验、规则或 LLM 规划，以及逐步截图和断言。使用方法和公告管理示例见 [FUNCTIONS.md](FUNCTIONS.md)。
