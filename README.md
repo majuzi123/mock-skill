@@ -142,9 +142,3 @@ python3 main.py run --config examples/vue-manage-system.json --page /system-user
 ```
 
 打开 `$OUT/SUMMARY.md` 查看汇总。模型走查、续跑、源码还原和七项目对照见 [PIPELINE.md](PIPELINE.md)，默认风险模式和各项关闭方式见 [RISK.md](RISK.md)。这条流程可独立于上面的 S0–S9 编排使用。
-
-## 语言约定
-
-- 文档、规则、报告、产物字段说明以中文为主。
-- 代码标识符、CLI 参数、JSON 键名、门禁检查 ID 保持英文，便于跨项目和脚本消费；脚本 docstring、注释和用户提示已改为中文。
-- 同一份规则同时存在于脚本数据源和中文规则文档中；修改规则时必须两处同步，并跑测试。
