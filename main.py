@@ -55,7 +55,7 @@ STEP_OPTIONS = {
                          "commit_evidence", "light_explore", "request_activity", "stop_repeated_errors",
                          "share_timeouts", "reuse_assets", "bounded_screening", "retry_confirm_row",
                          "action_followups", "overlap_screening"),
-    "depth": ("probe_guard_release", "depth_step_evidence", "no_prefix_reuse", "ground_missing",
+    "depth": ("depth_mode", "probe_guard_release", "depth_step_evidence", "no_prefix_reuse", "ground_missing",
               "ground_batch_size", "replay", "depth_limit", "depth_seconds"),
 }
 
@@ -69,7 +69,7 @@ STEPS = [
     ("propose", "4", "LLM: propose how to show the blocks that are still hidden"),
     ("render-proposals", "5", "run the LLM proposals on the real pages, freeze every state"),
     ("checks", "6", "program checks: page checks and relation checks"),
-    ("depth", "6b", "按风险选择多步场景并检查逐步断言"),
+    ("depth", "6b", "执行单页多步对照，记录请求时序与逐步证据"),
     ("review", "7", "LLM: rule walkthrough of the states, with the cause of each state"),
     ("summary", "-", "collect the numbers"),
 ]
@@ -128,6 +128,9 @@ class Pipeline:
                 raise Stop(f"page is not in configuration: {chosen_page}")
             self.cfg["pages"] = {chosen_page:self.cfg["pages"][chosen_page]}
         self.pages = self.cfg["pages"]
+        if (getattr(args, "depth_mode", None) == "transitions" and (args.depth_all or args.depth_limit)
+                and len(self.pages) != 1):
+            raise Stop("状态图对照需要单页记录。用 --page 选择一页，或启用 --risk-driven 自动逐页执行。")
         self.pages_json = json.dumps(self.pages, ensure_ascii=False)
         self.routes = ",".join(self.pages)
         self.out = Path(args.out).resolve()
@@ -505,6 +508,31 @@ class Pipeline:
         return f"page checks: {len(distinct)} distinct findings in {len(counted)} states ({len(problems) - len(counted)} uncaught request errors set apart); relation checks: {sum(len(p['findings']) for p in rel['pages'])} findings"
 
     def step_depth(self) -> str:
+        if self.args.depth_mode == "transitions":
+            from scripts import state_sequences
+            # Keep completed reports and any partial run after a deadline.
+            # A new run must never use stale screenshots or a prior report.
+            folder = self.out / "transitions"
+            attempt = 1
+            while folder.exists() and not state_sequences.awaiting_answer(folder):
+                attempt += 1
+                folder = self.out / f"transitions-{attempt}"
+            opts = argparse.Namespace(from_run=self.out, out=folder, stage="run", jobs=self.args.jobs,
+                                      llm_paths=0 if self.args.skip_llm else self.args.llm_paths,
+                                      llm_cmd=None if self.args.skip_llm else self.args.llm_cmd,
+                                      limit=self.args.depth_limit, depth_seconds=self.args.depth_seconds)
+            try:
+                if state_sequences.run(opts, pipeline=self) == state_sequences.WAITING:
+                    raise Stop("整页路径规划待交接，完成后可继续当前运行。", WAITING)
+            except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError) as exc:
+                raise Stop(f"depth: {exc}") from exc
+            self.depth_folder = folder.name
+            stats = read_json(folder / "results.json")
+            evidence = stats["evidence"]
+            return (f"{evidence['selected']}/{stats['planned']} 组入选，{evidence['completed']} 组完成操作，"
+                    f"{evidence['reviewable']} 组可复核，归并为 {len(stats['reviewGroups'])} 组待复核线索"
+                    if evidence["selected"] else "未找到有请求证据的单页对照，未执行多步验证")
+        say("    使用功能图模式 (--depth-mode functions)")
         from scripts import function_pipeline
         opts = argparse.Namespace(from_run=self.out, route=None, stage="run", strategy="rules",
                                   plans=None, model=None, jobs=self.args.jobs, limit=self.args.depth_limit,
@@ -526,7 +554,8 @@ class Pipeline:
         cands = [c for c in (self.cand_fields, *sorted(self.cand_clicks.parent.glob("clicks*.json")), self.cand_llm) if c.exists()]
         context = digest([getattr(self.args, "review_cache_key", None), self.args.llm_cmd, self.review_prompt(),
                           self.args.review_jobs, self.args.review_batch_size],
-                         [SKILL/"references/ux-rules.md", SKILL/"scripts/review_queue.py"])
+                         [SKILL/"references/ux-rules.md", SKILL/"scripts/review_queue.py",
+                          *([SKILL/"scripts/review_comparison.py"] if getattr(self.args, "compare_review", False) else [])])
         inputs = [self.inv, *cands, TOOLS/"states-to-review.js", TOOLS/"relations.js",
                   TOOLS/"commit-evidence.js", TOOLS/"request-activity.js", TOOLS/"task-impact.js", SKILL/"scripts/review_method.py"]
         extensions = ("png",) if getattr(self.args,"review_images_only",False) else ("png","html")
@@ -543,6 +572,7 @@ class Pipeline:
         if self.args.skip_llm:
             return "LLM step skipped (--skip-llm)"
         from scripts.review_reuse import restore
+        compare = getattr(self.args, "compare_review", False)
         names, chosen, cands, context, source = self.review_inputs()
         self.review_source = source
         select = self.review / "select.txt"
@@ -564,7 +594,7 @@ class Pipeline:
                 write_json(packets.parent / "reuse-context.json", context)
                 previous = sorted(self.review.parent.glob("7-review-previous-*"), reverse=True)
                 reused = restore(self.review, previous, context, 1 if self.args.legacy else self.args.review_batch_size,
-                                 not self.args.legacy, not (self.args.legacy or self.args.review_all_rules))
+                                 not self.args.legacy, not (self.args.legacy or self.args.review_all_rules), compare=compare)
                 write_json(self.review / "reuse.json", {"packets": reused})
                 say(f"    reused {reused} packets from identical review batches")
         (self.review / "prompt.md").write_text(self.review_prompt(), encoding="utf-8")
@@ -573,10 +603,18 @@ class Pipeline:
         def pending() -> list[str]:
             return sorted(e["transitionId"] for e in read_json(ledger).get("entries", []) if e.get("status") == "pending")
 
-        # Several reviewers at once, each on its own share of the pages. Whatever they leave is done by the single reviewer below.
-        workers = min(self.args.review_jobs, len({(p.get("transition", {}).get("pageId"), (p.get("imagesToInspect") or [None])[0])
-                                                  for p in map(read_json, packets.glob("TR-*.json"))}))
-        if self.args.llm_cmd and workers > 1 and not self.args.legacy and self.args.review_batch_size > 1 and pending():
+        # Freeze assignments after cache restoration. A failed worker's pending
+        # batches can still be picked up by the single reviewer below.
+        assignments = []
+        if self.args.llm_cmd and self.args.review_jobs > 1 and not self.args.legacy and pending():
+            from scripts.review_queue import schedule
+            entries = {e["transitionId"]: e for e in read_json(ledger)["entries"]}
+            assignments = schedule(entries, packets, self.args.review_batch_size, self.args.review_jobs, compare=compare)
+        workers = len(assignments)
+        if workers > 1:
+            write_json(ledger.parent / "review-schedule.json",
+                       dict(size=self.args.review_batch_size, workers=assignments, compare=compare))
+            say(f"    {sum(map(len, assignments))} 个待审批次，启动 {workers} 个并发走查任务")
             prompts = []
             for i in range(workers):
                 prompts.append(self.review / f"prompt.{i}.md")
@@ -586,7 +624,16 @@ class Pipeline:
                 list(pool.map(lambda i: self.run_llm("review", prompts[i], f"w{i}"), range(workers)))
         self.llm("review", self.review / "prompt.md", lambda: not pending(), f"a submitted result for every packet ({len(pending())} pending)")
         findings = self.review / "preview" / "run" / "ai-findings.json"
-        n = len(read_json(findings).get("findings", [])) if findings.exists() else 0
+        observed = read_json(findings).get("findings", []) if findings.exists() else []
+        n = len(observed)
+        if compare:
+            from scripts.review_comparison import summarize
+            from scripts.review_table import review_hints
+            entries = read_json(ledger)["entries"]
+            groups = summarize(entries, observed)
+            hints = [] if getattr(self.args, "review_images_only", False) else list(review_hints(packets.parent, entries))
+            write_json(packets.parent / "comparison-findings.json", {"groups": groups, "reviewHints": hints})
+            say(f"    {n} findings in {len(groups)} comparison groups")
         return f"{len(list(packets.glob('TR-*.json')))} packets reviewed, {n} findings"
 
     def step_summary(self) -> str:
@@ -617,10 +664,30 @@ class Pipeline:
             "reviewObservations": sum(f.get("observationCount", 1) for f in issues) if issues is not None else None,
             "reviewAffectedTransitions": len({f["transitionId"] for f in issues}) if issues is not None else None,
         }
-        if "depth" in self.state["done"]:
+        comparison = findings.with_name("comparison-findings.json")
+        if getattr(self.args, "compare_review", False) and comparison.exists():
+            reviewed = read_json(comparison)
+            groups = reviewed["groups"]
+            summary["reviewComparisonGroups"] = len(groups)
+            summary["reviewContrastGroups"] = sum(bool(g.get("contrasts")) for g in groups)
+            summary["reviewTableHints"] = len(reviewed.get("reviewHints", []))
+        depth = self.state["done"].get("depth")
+        if depth and depth.get("options", {}).get("depth_mode") == "transitions":
+            folder = depth["folder"]
+            result = read_json(self.out / folder / "results.json")
+            evidence = result["evidence"]
+            summary["depth"] = dict(mode="transitions", folder=folder, counts=result["counts"],
+                                    planner=result.get("planner"),
+                                    supplemental=result.get("supplemental", 0), strategies=result.get("strategies", {}),
+                                    blockedFindings=result.get("blockedFindings", 0),
+                                    evidence=evidence, edges=result["edges"], planned=result["planned"],
+                                    replays=result["replays"], reviewGroups=len(result["reviewGroups"]),
+                                    timeSkipped=result["counts"].get("skipped", 0),
+                                    budgetSkipped=result["planned"] - evidence["selected"])
+        elif depth:
             result = read_json(self.out / "functional/results.json")
             budget = read_json(self.out / "functional/budget.json")
-            summary["depth"] = dict(counts=result["counts"], scenarios=len(result["results"]),
+            summary["depth"] = dict(mode="functions", counts=result["counts"], scenarios=len(result["results"]),
                                     reviewGroups=len(result["reviewGroups"]) if "reviewGroups" in result else None,
                                     functions=len(result["functions"]), relations=len(result["relationsTested"]),
                                     blocked=len(budget["blocked"]),
@@ -654,13 +721,40 @@ class Pipeline:
         if issues is not None:
             lines.append(f"- Review observations before grouping: {summary['reviewObservations']} across "
                          f"{summary['reviewAffectedTransitions']} affected transitions")
+        if "reviewComparisonGroups" in summary:
+            lines.append(f"- Findings after state comparison: {summary['reviewComparisonGroups']} groups, "
+                         f"{summary['reviewContrastGroups']} with explicit contrast references "
+                         "(7-review/preview/run/comparison-findings.json)")
+            if summary["reviewTableHints"]:
+                lines.append(f"- 表格局部留白待核查 {summary['reviewTableHints']} 个状态，单列在 reviewHints 中")
         if "walkthrough" in summary:
             w = summary["walkthrough"]
             lines.append(f"- 选中 {w['selected']} 个非基线状态。含正常页面共 {w['packets']} 个走查包，"
                          f"{w['pending']} 个未走查，{w['needsRuntimeCheck']} 个需运行时复核。")
             if w["missingScreenshots"]:
                 lines.append("- 缺少截图，未作视觉判定的状态包括 " + "、".join(w["missingScreenshots"]))
-        if "depth" in summary:
+        if summary.get("depth", {}).get("mode") == "transitions":
+            d = summary["depth"]
+            ev, counts = d["evidence"], d["counts"]
+            lines += ["", "## 单页多步对照", "",
+                      f"根据 {d['edges']} 条实测点击边和 {d['supplemental']} 个源码补充入口生成 {d['planned']} 组对照，入选 {ev['selected']} 组。"
+                      f"数量限制排除 {d['budgetSkipped']} 组，时间预算跳过 {d['timeSkipped']} 组。"
+                      f"实际回放 {d['replays']} 条路径。"]
+            if ev["selected"]:
+                lines += [f"完成操作和时序验证 {ev['completed']} 组，控件受限 {counts.get('guarded', 0)} 组，"
+                          f"合计可复核 {ev['reviewable']} 组，证据不足 {counts.get('inconclusive', 0)} 组。",
+                          f"待复核 {counts.get('candidate', 0)} 组，按现象归并后为 {d['reviewGroups']} 组线索。"]
+                if d["blockedFindings"]:
+                    lines.append(f"其中 {d['blockedFindings']} 组在失败后仍受限，计入待复核，未计入完成操作。")
+            else:
+                lines += ["没有满足条件的对照，本页未进行多步验证。"]
+            lines += [f"[对照结果与截图]({d['folder']}/REPORT.md) · [点击图]({d['folder']}/graph.json)"]
+            if d.get("planner"):
+                p = d["planner"]
+                lines.append(f"整页规划 {p['status']}，补充 {p['accepted']} 组，"
+                             f"其中 {p['counts'].get('candidate', 0)} 组待复核。"
+                             f"[规划记录]({d['folder']}/llm/planning.json)")
+        elif "depth" in summary:
             d = summary["depth"]
             grouped = f"归为 {d['reviewGroups']} 组待复核线索，" if d["reviewGroups"] is not None else ""
             lines += ["", "## 深度探索", "",
@@ -779,17 +873,23 @@ Rules:
     def review_prompt(self, shard: str = "") -> str:
         r = self.review
         draft = r / 'preview' / 'run' / 'results-draft' / (f"w{shard.split('/')[0]}" if shard else "")
-        part = f" --shard {shard}" if shard else ""
+        part = f" --shard {shard} --scheduled" if shard else ""
+        compare = getattr(self.args, "compare_review", False)
+        if compare:
+            part += " --compare"
         size = 1 if self.args.legacy else self.args.review_batch_size
         queue = f"python3 {shlex.quote(str(SKILL / 'scripts' / 'review_queue.py'))}"
         root = shlex.quote(str(r))
-        if size > 1:
+        if size > 1 or shard:
             compact = " --compact" if getattr(self.args, "compact_review", False) else ""
             fetch = f"Get the next page batch with `{queue} next-batch --root {root} --size {size}{part}{compact}`."
             if compact:
                 fetch += (" Apply sharedPacketFields to every packet if present. Apply each instructionGroups entry"
                           " only to its listed transitionIds. Keep all packet-specific instructions and evidence separate.")
             inspect = "Open each distinct image in the top-level imagesToInspect once. Compare each state independently with the shared normal image. Never transfer a finding or observation between packets."
+            if compare:
+                from scripts.review_comparison import INSTRUCTIONS
+                inspect = INSTRUCTIONS
             output = "a JSON array containing exactly one result per packet in this batch"
             submit = f"{queue} submit-batch <result-file> --root {root} --size {size}{part}"
         else:
@@ -814,6 +914,8 @@ Rules:
    Example: a failed load redirects to an unrelated error page. Its misleading copy, lost navigation and absent recovery share one key.
    Use distinct keys for independent defects even in the same form or rule, and for different triggering conditions.
    Do not use a rule ID, transition ID or generic page name alone as the key. Keep all evidence."""
+        if compare:
+            grouping = grouping.replace("and for different triggering conditions", "and for different user-visible outcomes")
         evidence_instruction = ("Use only packet evidence, rules and these screenshots. Do not read HTML or other files."
                                 if getattr(self.args,"review_images_only",False) else
                                 "Read frozenPages for text or structure when needed.")
@@ -867,6 +969,13 @@ Rules of conduct:
                 continue
             options = {key: getattr(self.args, key) for key in STEP_OPTIONS.get(name, ())
                        if hasattr(self.args, key)}
+            if name == "depth" and options.get("depth_mode") == "transitions":
+                options["transition_version"] = 3
+                if self.args.llm_paths and not self.args.skip_llm:
+                    provider = hashlib.sha256(self.args.llm_cmd.encode()).hexdigest() if self.args.llm_cmd else "handoff"
+                    options["graph_planner"] = [self.args.llm_paths, provider]
+            if name == "propose" and not getattr(self.args, "skip_llm", False) and "--skip-llm" in done.get(name, {}).get("result", ""):
+                done.pop(name)
             if done.get(name, {}).get("options", {}) != options:
                 done.pop(name, None)
             if name == "review" and hasattr(self.args, "review_limit") and not self.args.skip_llm:
@@ -895,6 +1004,8 @@ Rules of conduct:
             self.state["done"][name] = {"result": result, "seconds": round(time.time() - started), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if options:
                 self.state["done"][name]["options"] = options
+            if name == "depth" and options.get("depth_mode") == "transitions" and hasattr(self, "depth_folder"):
+                self.state["done"][name]["folder"] = self.depth_folder
             if name == "review" and hasattr(self.args, "review_limit"):
                 self.state["done"][name]["limit"] = int(self.args.review_limit)
                 if not self.args.skip_llm and getattr(self, "review_source", None):
@@ -977,8 +1088,8 @@ def main() -> int:
     run.add_argument("--from", dest="from_step", choices=NAMES, help="run again starting at this step")
     run.add_argument("--to", dest="to_step", choices=NAMES, help="stop after this step")
     run.add_argument("--force", action="store_true", help="run every selected step again, also finished ones")
-    run.add_argument("--llm-cmd", help="shell command that receives a prompt on stdin and acts on it (an agent that can read and write files)")
-    run.add_argument("--skip-llm", action="store_true", help="skip steps 4 and 7 (program steps only)")
+    run.add_argument("--llm-cmd", help="优先使用指定的代理命令，其次读取 WEBDETECTOR_LLM_CMD，未配置时按提示交接文件")
+    run.add_argument("--skip-llm", action="store_true", help="跳过模型补充状态、整页路径规划和模型走查")
     run.add_argument("--page", help="只测试配置中的一条路由，使用独立输出目录")
     run.add_argument("--risk-driven", action=argparse.BooleanOptionalAction, default=None, help="默认启用风险排序、轻量探索、表单证据和早停，每页上限 600 秒")
     run.add_argument("--page-seconds", type=int, help="默认每页 600 秒（含模型），风险模式按页单独计时")
@@ -1010,15 +1121,19 @@ def main() -> int:
                      help="走查最多选取 N 个非正常状态，默认 0 表示全部，正常页另计")
     run.add_argument("--node-modules", help="folder with playwright-core, @vue/compiler-sfc, @babel/parser")
     run.add_argument("--jobs", type=int, default=8, help="global limit for concurrent page opens (default 8)")
+    run.add_argument("--depth-mode", choices=("transitions", "functions"),
+                     help="默认从单页点击状态图生成对照，functions 使用原功能图方案")
     depth = run.add_mutually_exclusive_group()
-    depth.add_argument("--depth-limit", type=int, default=0, help="每页最多追加多少个风险优先的多步场景，0 表示全部")
-    depth.add_argument("--depth-all", action="store_true", default=None, help="执行所有可执行的规则场景（默认）")
+    depth.add_argument("--depth-limit", type=int, default=0, help="单页多步对照组上限，功能图模式按场景计，0 不限")
+    depth.add_argument("--depth-all", action="store_true", default=None, help="执行全部可用对照（默认）")
     depth.add_argument("--no-depth", "--no-depth-all", dest="depth_all", action="store_false", default=None,
                        help="关闭多步测试，仅执行广度流程")
     run.add_argument("--depth-seconds", type=int, help="深度渲染的软时间预算，到期不启动新组")
     run.add_argument("--legacy", action="store_true", help="use the original rendering, probe and single-packet review")
-    run.add_argument("--review-jobs", type=int, default=4, help="reviewers working at the same time, each on its own pages (default 4; 1 = one after the other)")
+    run.add_argument("--review-jobs", type=int, default=4, help="自动走查并发任务上限，同一页面可分批并发，默认 4，1 为串行")
     run.add_argument("--review-all-rules", action="store_true", help="the reviewer writes an answer for every rule, also the satisfied ones (slower, as before)")
+    run.add_argument("--compare-review", action=argparse.BooleanOptionalAction, default=None,
+                     help="批量走查默认启用 V4，先逐包检查再比较同组状态。用 --no-compare-review 关闭对比")
     run.add_argument("--compact-review", action=argparse.BooleanOptionalAction, default=None, help="同页批次共用重复说明，默认每批最多 6 个包")
     run.add_argument("--review-batch-size", type=int, help="同一页面每次走查的包数，紧凑模式默认 6，普通模式默认 4，1 表示逐包审查")
     run.add_argument("--max-fields", type=int, default=0, help="每接口基础字段变体上限，默认 0 不限")
@@ -1032,9 +1147,19 @@ def main() -> int:
     rs = sub.add_parser("restore", help="remove the data-u marks from the project source")
     rs.add_argument("--config", required=True)
     from scripts import function_pipeline
+    from scripts import state_sequences
+    state_sequences.add_command(sub)
+    state_sequences.add_planner_flags(run)
     function_pipeline.add_command(sub)
     function_pipeline.add_depth_flags(run)
     args = ap.parse_args()
+    if args.command in ("run", "transitions") and not getattr(args, "path_plans", None):
+        if getattr(args, "skip_llm", False):
+            args.llm_cmd = None
+        elif args.llm_cmd is None:
+            args.llm_cmd = os.environ.get("WEBDETECTOR_LLM_CMD", "").strip() or None
+    if getattr(args, "llm_paths", 0) < 0:
+        ap.error("--llm-paths 必须为非负整数")
     if args.command == "functions":
         if args.risk_first is None:
             args.risk_first = args.strategy == "rules"
@@ -1043,6 +1168,13 @@ def main() -> int:
     if args.command == "run":
         if args.risk_driven is None:
             args.risk_driven = not args.legacy
+        function_options = args.ground_missing or args.replay or args.no_prefix_reuse or args.probe_guard_release
+        if args.depth_mode is None:
+            args.depth_mode = "functions" if function_options or not args.risk_driven else "transitions"
+        if args.depth_mode == "transitions" and function_options:
+            ap.error("--ground-missing、--replay、--no-prefix-reuse 和 --probe-guard-release 仅用于 --depth-mode functions")
+        if args.depth_mode == "transitions" and args.action_followups is None:
+            args.action_followups = True
         # Dependent optimizations must not silently turn an explicitly disabled feature back on.
         if args.request_activity is False:
             if args.light_explore or args.risk_stop:
@@ -1071,6 +1203,10 @@ def main() -> int:
             args.compact_review = not args.legacy
         if args.review_batch_size is None:
             args.review_batch_size = 6 if args.compact_review and not args.legacy else 4
+        if args.compare_review is None:
+            args.compare_review = not args.legacy and not args.skip_llm and args.review_batch_size >= 2
+        elif args.compare_review and (args.legacy or args.review_batch_size < 2):
+            ap.error("--compare-review requires --review-batch-size >= 2 and cannot be used with --legacy")
         if min(args.jobs, args.review_batch_size, args.review_jobs, args.click_depth) < 1:
             ap.error("--jobs, --review-jobs, --review-batch-size and --click-depth must be positive")
         if min(args.max_fields, args.max_clicks, args.max_probe_clicks, args.review_limit) < 0:
@@ -1086,11 +1222,18 @@ def main() -> int:
             ap.error("深度探索需要正整数 --depth-limit 或 --depth-all")
         if args.depth_seconds is not None and args.depth_seconds < 1:
             ap.error("--depth-seconds 必须大于零")
+        if args.depth_mode == "transitions" and args.depth_seconds and args.depth_seconds > 600:
+            ap.error("状态图对照的 --depth-seconds 不能超过 600")
     try:
         if args.command == "status":
             return cmd_status(args)
         if args.command == "restore":
             return cmd_restore(args)
+        if args.command == "transitions":
+            try:
+                return state_sequences.run(args)
+            except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError) as exc:
+                raise Stop(f"transitions: {exc}") from exc
         if args.command == "functions":
             try:
                 pipeline = Pipeline(args)

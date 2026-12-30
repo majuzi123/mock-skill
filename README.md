@@ -1,6 +1,6 @@
 # webDetector · Vue 单页面 UX 自动化测试
 
-webDetector 结合 Vue 源码和浏览器中的实际操作，检查用户在正常、异常和重试路径上能否完成任务。它从源码推断功能和依赖，用 Playwright 操作页面、模拟接口响应，保存触发步骤、请求记录、截图和断言结果。基础流程无需手写业务契约，也无需模型账号。
+webDetector 结合 Vue 源码和浏览器中的实际操作，检查用户在正常、异常和重试路径上能否完成任务。它从源码定位交互入口，用 Playwright 操作页面、模拟接口响应，再根据实际观察到的点击和请求生成多步对照，保存每一步的截图与请求记录。默认启用模型增强，无需手写业务契约。
 
 [快速开始](#快速开始) · [接入自己的项目](#接入自己的项目) · [查看结果](#查看结果) · [常用参数](#常用参数) · [实验结果](#实验结果) · [详细文档](#详细文档)
 
@@ -9,20 +9,21 @@ webDetector 结合 Vue 源码和浏览器中的实际操作，检查用户在正
 | 用户任务 | 测试方式 | 需要复核的现象 |
 |---|---|---|
 | 查看列表 | 对比加载中、空数据、无权限和服务器错误 | 请求已失败，页面仍在加载，或显示与空列表相同的反馈 |
-| 连续搜索 | 先搜索 A，再搜索 B，让 A 的响应最后到达 | 输入框里是 B，列表却显示 A 的结果 |
-| 编辑并保存 | 对比正常保存、提交失败和再次提交 | 失败后输入丢失、误报成功，或同一次操作发出重复写请求 |
+| 重复提交 | 首次提交请求保持等待，分别观察等待和再次确认 | 同一表单在首次请求结束前再次发出相同写请求 |
+| 异常后继续操作 | 请求等待或返回 HTTP 500 后继续点击，与只等待的情况对照 | 点击后出现成功提示，但没有观察到对应的新请求 |
 
-**功能图**描述同一页内可以组合的任务。**状态图**记录执行这些任务时实际出现的画面与转换。两者通过按钮、显示条件和接口响应关联。每条多步路径限定在同一页面内。
+**状态图**记录用户点击前后的画面、按钮和请求。默认深度测试比较重复操作、失败恢复、响应乱序、并发干扰、中断操作和取消后的状态残留。搜索与取消入口可以从同页源码补充，执行时再用请求、可见内容和逐步截图核实。每条路径限定在同一页面内。需要验证业务假设时，可单独使用[功能图模式](FUNCTIONS.md)。
 
 ```mermaid
 flowchart LR
     A["Vue 源码与正常页"] --> B["识别入口、条件与接口"]
     B --> C["探索页面状态"]
     C --> D["单页检查与状态对比"]
-    B --> E["构建功能依赖图"]
-    C --> E
-    E --> F["多步操作与正常对照"]
-    C --> G["可选的模型补充与走查"]
+    C --> E["提取点击状态图与请求记录"]
+    E --> F["多步操作与时序对照"]
+    C --> G["模型补充与走查"]
+    E --> I["模型规划新路径"]
+    I --> F
     D --> H["报告与复核证据"]
     F --> H
     G --> H
@@ -105,10 +106,11 @@ JSON
 ### 2. 运行单页测试
 
 ```bash
-python3 main.py run --config "$CFG" --page /users --out "$OUT" \
-  --skip-llm --profile-render
+python3 main.py run --config "$CFG" --page /users --out "$OUT" --profile-render
 python3 main.py status --out "$OUT"
 ```
+
+**默认启用模型补充隐藏界面、整页路径规划和 V4 两阶段走查。** 每批先逐包检查，再对比同页相关状态，最后一次提交。可用环境变量 `WEBDETECTOR_LLM_CMD` 配置受信任的代理命令，也可以用 `--llm-cmd` 为本次运行指定命令。未配置命令时，需要模型的步骤会给出提示文件并以退出码 3 暂停。让代理按提示写入结果，再用同一个 `$OUT` 重跑原命令即可续跑。
 
 这条命令默认执行风险优先的状态探索、程序检查和多步测试，**每页最多 600 秒**。配置中有多个页面时，省略 `--page` 会按顺序逐页运行。每页拥有独立预算和结果目录，`$OUT/pages.json` 记录路由与子目录的对应关系。
 
@@ -129,12 +131,14 @@ python3 main.py functions --config "$CFG" --route /users \
 |---|---|
 | 哪些步骤已完成，有没有超时 | `state.json`、`budget.json` |
 | 哪些状态触发了异常，怎样复现 | `6-checks/page-problems.json`、`6-checks/relations.json` 和 `5-render/` 下的报告与截图 |
-| 哪些功能被识别，哪些假设没有执行 | `functional/GRAPH.md`、`functional/hypotheses.json`、`functional/skipped.json` |
-| 哪一步违反了预期 | `functional/FUNCTIONS.md`、`functional/results.json` 和 `functional/render/` |
-| 多步操作经过了哪些画面 | `functional/step-graph.json` |
+| 哪些点击被组合成多步对照 | `transitions/graph.json`、`transitions/pairs.json` |
+| 模型补充了哪些路径 | `transitions/llm/planning.json` 记录接纳和拒绝情况。有效路径与逐步证据见 `llm/pairs.json` 和 `llm/render/report.json` |
+| 具体看到了什么，哪些受限或未执行 | `transitions/REPORT.md`、`transitions/results.json` 和 `transitions/render/report.json` |
+| 可选功能图模式的假设及断言 | `functional/GRAPH.md`、`functional/FUNCTIONS.md`、`functional/skipped.json` |
 | 模型走查报告了什么 | 启用模型后查看 `7-review/preview/run/ai-findings.json` |
+| 哪些状态出现了同一个问题 | V4 的归并结果、对照截图和表格待核查线索见 `7-review/preview/run/comparison-findings.json` |
 
-多步结果中，`pass` 表示已执行的断言成立，`candidate` 表示发现待复核的异常，`inconclusive` 表示动作或证据不完整。若执行场景数为 0，请先查 `functional/skipped.json` 和 `functional/budget.json`。同一问题可能触发多条检查，统计独立问题前要按触发条件和根因归并。
+`observed` 表示完成观察，`candidate` 表示有待复核的现象。`guarded` 表示两次采样都确认控件受限，未执行该次点击。`inconclusive` 表示证据不足，`skipped` 表示因时间预算跳过。对照数为零时本页未做多步验证。重新执行深度阶段会另建 `transitions-2/` 等目录，请跟随 `SUMMARY.md` 的链接查看本次证据。
 
 ### 续跑与还原源码
 
@@ -158,11 +162,18 @@ python3 main.py restore --config "$CFG"
 | `--jobs N` | 最多并发打开 8 个页面。机器资源紧张时可调低 |
 | `--click-depth N` | 最多探索 4 层点击路径。此值不限制功能场景的操作步数 |
 | `--max-fields N`、`--max-clicks N`、`--max-probe-clicks N` | 默认均为 0，不额外限制基础字段变体、每层点击路径和探测入口数量 |
-| `--depth-limit N` | 默认不限制可执行多步场景数量。用 `--no-depth` 只做广度探索 |
+| `--depth-mode` | 默认 `transitions`。指定 `functions` 使用原功能图方案。旧命令的自动选择规则见 [PIPELINE.md](PIPELINE.md#时间数量和覆盖范围) |
+| `--depth-limit N` | 默认 0，执行全部可用对照。正整数限制对照组数，`--no-depth` 只做广度探索 |
+| `--depth-seconds N` | 软预算到期后只完成已启动的组，仍受单页硬时限约束 |
 | `--review-limit N` | 默认 0，全部可审查状态进入模型走查队列。正整数限制异常状态数量，正常页另计 |
+| `--no-compare-review` | 关闭默认的 V4 状态对比，保留独立走查。`--legacy` 或 `--review-batch-size 1` 自动使用逐包走查 |
+| `--review-batch-size N` | 同一页面、同一基准截图的审查包分批处理，默认每批最多 6 个 |
+| `--review-jobs N` | 自动走查默认最多 4 个任务并发，同一页面的不同批次可同时审查，设为 1 改为串行 |
 | `--profile-render` | 记录渲染分项耗时，便于分析等待、页面操作和截图开销 |
 
-**模型可选。** 保留 `--skip-llm` 即可完成程序检查。启用模型时，在新目录中去掉此参数，按终端提示交接文件，或用 `--llm-cmd` 指定能从标准输入接收提示并读写文件的代理。默认紧凑走查每批最多 6 个包。若要让模型参与多步假设规划，请使用 `main.py functions --strategy hybrid` 或 `--strategy llm`。
+例如同一页面、同一基准截图有 24 个待审包时，默认分成 4 批。配置代理命令后，4 批可同时走查。只想运行程序检查时可指定 `--skip-llm`。
+
+默认单页模式会把整页点击图和已测路径交给模型，最多补充 5 组新对照。配置代理命令后，规划与规则回放并行。`--llm-paths 0` 只关闭这项规划。也可[单独导出规划提示或回放已有路径](PIPELINE.md#整页点击图的模型规划)。功能图模式仍可用 `main.py functions --strategy hybrid` 或 `--strategy llm`。
 
 遇到启动问题时，先检查 `NODE_PATH` 和 `PW_CHANNEL`。在 Linux 上若 Chromium 启动后立即退出，可尝试将仓库移到较短的可写路径。若页面被重定向或未录到接口，先查看 `0-record/` 中的正常页截图，再检查登录和接口配置。
 

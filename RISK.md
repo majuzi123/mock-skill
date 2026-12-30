@@ -1,6 +1,6 @@
 # 单页面风险优先探索
 
-在项目根目录设置临时目录和现有 Node、Python 环境。下面的命令只访问配置中选定的路由，默认开启可执行的多步规则探索。示例关闭模型阶段，适合本地验证。
+在项目根目录设置临时目录和现有 Node、Python 环境。下面的命令只访问配置中选定的路由，默认从同一页已验证的点击和请求中生成多步对照。模型增强默认开启，未配置代理命令时按提示交接文件。
 
 ```bash
 mkdir -p -m 700 "$PWD/tmp"
@@ -8,7 +8,7 @@ export TMPDIR="$PWD/tmp" TMP="$PWD/tmp" TEMP="$PWD/tmp"
 python3 mock-skill/main.py run \
   --config mock-skill/examples/vue-manage-system.json \
   --out tmp/single-user --page /system-user \
-  --profile-render --skip-llm
+  --profile-render
 ```
 
 为每条路由使用独立输出目录。首次运行会按原流程标记源码。若已有标记，风险模式会逐文件重新计算，只有与已有源码完全一致时才复用。独立运行时所需的入口必须在开发服务器上可用。
@@ -21,19 +21,21 @@ python3 mock-skill/main.py run \
 python3 mock-skill/main.py run \
   --config mock-skill/examples/vue-manage-system.json \
   --out tmp/single-user-full --page /system-user \
-  --skip-llm --profile-render --depth-all --jobs 8 \
+  --profile-render --depth-all --jobs 8 \
   --risk-driven --recheck-baseline --reuse-assets --share-timeouts \
   --bounded-screening --reuse-probe-login --retry-confirm-row --action-followups \
-  --overlap-screening --depth-step-evidence --parallel-watch --probe-guard-release
+  --overlap-screening --depth-step-evidence --parallel-watch --depth-mode transitions
 ```
 
 ## 时间与范围
 
 - `--page` 从配置选择一条路由。多步场景保持在同一页。路由所依赖的通用组件和登录仍可能加载。
 - `run` 默认开启 `--risk-driven` 和多步检查，每页上限 600 秒。用 `--page-seconds` 可缩短时限。包含预检、建图、浏览器、深度执行和自动调用模型的时间。POSIX 看门狗在截止前预留至多半秒用于结束进程。超时返回 124，`budget.json` 记录 deadline，只有 `state.json` 中已完成的步骤可用。中断时当前阶段可能缺少报告。重新执行命令会启动新的预算，人工等待不累计。默认情况下，未指定 `--page` 的多路由配置按顺序执行，每条路由都有独立的输出目录和时限。根目录的 `pages.json` 记录目录映射。
-- 模型走查默认使用 `--review-limit 0`，将全部可审查状态放入队列。若要复用旧版的抽样上限，显式指定 `--review-limit 12`。该选项不影响浏览器探索。`--depth-limit N` 可指定多步场景上限。
+- 模型走查默认使用 `--review-limit 0`，将全部可审查状态放入队列。若要复用旧版的抽样上限，显式指定 `--review-limit 12`。该选项不影响浏览器探索。`--depth-limit N` 可指定多步对照组上限，`--depth-seconds N` 在时间耗尽后停止启动新组。复用同一控制路径的多组对照共享启动决定。
 
-用 `--no-risk-driven` 可关闭风险优化组、自动逐页拆分和默认硬时限。可另行指定 `--page-seconds`，此时多路由共享这段时间。仅测广度请加 `--no-depth`。关闭请求观察时同时关闭依赖它的轻量探索、重复错误早停和同字段早停，关闭风险排序时同时关闭同字段早停。
+默认深度阶段使用 `--depth-mode transitions`，查看 `SUMMARY.md` 所链接的逐步证据。`--depth-mode functions` 可重跑原功能图方案。显式使用 `--probe-guard-release`、`--ground-missing`、正数 `--replay` 或 `--no-prefix-reuse` 时，旧命令自动选用功能图模式。
+
+用 `--no-risk-driven` 可关闭风险优化组、自动逐页拆分和默认硬时限，未显式指定深度模式时沿用原功能图。可另行指定 `--page-seconds`，此时多路由共享这段时间。仅测广度请加 `--no-depth`。关闭请求观察时同时关闭依赖它的轻量探索、重复错误早停和同字段早停，关闭风险排序时同时关闭同字段早停。
 
 |独立开关|作用|
 |---|---|
@@ -59,7 +61,7 @@ python3 mock-skill/main.py run \
 
 ## 模型复用
 
-移除 `--skip-llm` 可按原流程使用配置的模型。需要复用时，指定 `--review-cache-key`，值应明确标识模型版本和推理参数。仅在同一输出目录中从先前完成的批次复用。旧版本没有批次凭据的结果不能直接进入缓存。队列重新校验整批结果。包内容、提示词、规则、所用截图、冻结 HTML 或模型配置发生变化时保留待审状态。
+使用 `--llm-cmd` 或 `WEBDETECTOR_LLM_CMD` 可自动调用指定代理，添加 `--skip-llm` 可单独测试程序流程。需要复用时，指定 `--review-cache-key`，值应明确标识模型版本和推理参数。仅在同一输出目录中从先前完成的批次复用。旧版本没有批次凭据的结果不能直接进入缓存。队列重新校验整批结果。包内容、提示词、规则、所用截图、冻结 HTML 或模型配置发生变化时保留待审状态。
 
 只读截图的工作流可显式使用 `--review-images-only`，走查包不附带冻结 HTML。涉及文字结构或无障碍语义的判断会缺少这部分证据。默认保持完整输入。两种模式不共享结果。审查结果所在的 `7-review/reuse.json` 记录命中的包数。没有重新运行模型时，不能用历史调用量充当实际节省量。
 
@@ -72,6 +74,10 @@ python3 mock-skill/main.py run \
 同一接口的多个失败状态可归在同一条线索下。`observations` 保留各触发候选、状态及可测得的 `loadingAfterResponseMs`。时间是观察窗口内的持续时间下界。对合并状态，不能将另一条候选的脚本错误算到当前候选上。
 
 ## 同页紧凑走查
+
+`run` 的批量走查默认使用 V4，先逐包检查，再对比同组状态。用 `--no-compare-review` 关闭状态对比。`--no-compact-review` 只调整展示格式和默认批量，保留 V4。
+
+自动走查按批次并发，同一基准截图下的不同批次可以同时执行。`--review-jobs` 默认是 4，表示同时运行的任务上限。每个任务可能依次审查多批。用 `--review-jobs 1` 可以在不改变批次大小的情况下测量串行耗时。
 
 `run` 默认使用 `--compact-review`，每批最多 6 个包。只合并同页且正常截图相同的包，明确指定 `--review-batch-size N` 可覆盖批量。`--no-compact-review` 恢复普通模式，每批默认 4 个包，逐包和旧版模式保留原格式。
 
@@ -109,7 +115,7 @@ python3 mock-skill/main.py run \
 
 - `--action-followups` 在普通点击流程中观察请求所属的动作序号，保留前两个请求并把末步的写请求优先加入候选。每个点击层最多选 12 个派生故障，优先覆盖不同路径。记录 `followup.step`（从 1 开始）和 `followup.applied`，未命中目标请求时记录执行错误。开始截图后工具自身的请求不再纳入选样。在两步之间很晚发出的请求仍可能归到后一步，需要结合正常对照核实。
 - `--overlap-screening` 仅在稳定的单页运行中生效。长文本与大数值开始分组筛查后，可在同一浏览器并发限制内提前执行排在首个分组字段之前的独立空值检查。按原顺序合并，`performance.json` 中的 `overlappedFields` 列出提前排队的候选。
-- `--depth-step-evidence` 让整页流程的多步阶段沿用 `functions --risk-first` 的逐步证据策略。保留逐步请求、断言与截图，全部通过且无操作及脚本错误时省略终态 HTML。重复截图只保留一份，步骤记录的 `imageSha256` 可用于核对。对于该页录制期间已观察到网络失败的跨源 GET，按完整 URL 回放失败。如果普通渲染的缓存无法完整回放，逐步模式会重新录制，不会把先前未录到的请求当作已知故障。首次出现、不同参数或未匹配的其他请求照常阻断，不能据此判为通过。
+- `--depth-step-evidence` 在整页流程中启用逐步证据模式。保留逐步请求、断言与截图，全部通过且无操作及脚本错误时省略终态 HTML。功能图模式下重复截图只保留一份，步骤记录的 `imageSha256` 可用于核对。对于该页录制期间已观察到网络失败的跨源 GET，按完整 URL 回放失败。如果普通渲染的缓存无法完整回放，逐步模式会重新录制，不会把先前未录到的请求当作已知故障。首次出现、不同参数或未匹配的其他请求照常阻断，不能据此判为通过。
 - `--parallel-watch` 可在快速模式、启用虚拟时钟、单页并发至少为 2 且存在内容标记时，将录制阶段的正常页复查与观察页面自行变化并行。两次独立打开都完整回放，未报错、未观察到变化，且 URL、结构、文字和截图字节均一致时，复用观察开始前的截图来校验正常页，见 `performance.json` 的 `watchedBaselines`。动态页面仍重新打开两次校验，可能增加一次打开。没有给动态页面启用此选项的必要。
 
 
@@ -125,7 +131,7 @@ python3 mock-skill/main.py run \
 
 ### 保存期间的后台响应
 
-风险优先规则模式默认用 `--probe-guard-release` 检查保存遮罩是否受并发读取影响。初次等待对照必须通过，重复点击须被加载遮罩拦截，两者启动时都只能有一个成功回放的 GET 且路径相同。满足条件后，调度器按现有预算增加一对同页场景。两条路径都在写请求仍等待、遮罩确实挡住按钮后，才释放同一个已录制的读取响应。一路等待，一路尝试再次点击。禁用或遮罩仍在时不会强制点击。只在读取按计划完成且首步断言通过时采信，记录见 `releaseReads` 和请求的 `releasedUnderMask`。可用 `--no-probe-guard-release` 关闭。
+功能图的风险优先规则模式默认用 `--probe-guard-release` 检查保存遮罩是否受并发读取影响。初次等待对照必须通过，重复点击须被加载遮罩拦截，两者启动时都只能有一个成功回放的 GET 且路径相同。满足条件后，调度器按现有预算增加一对同页场景。两条路径都在写请求仍等待、遮罩确实挡住按钮后，才释放同一个已录制的读取响应。一路等待，一路尝试再次点击。禁用或遮罩仍在时不会强制点击。只在读取按计划完成且首步断言通过时采信，记录见 `releaseReads` 和请求的 `releasedUnderMask`。可用 `--no-probe-guard-release` 关闭。
 
 ### 测试环境与写入
 

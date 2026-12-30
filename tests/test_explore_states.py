@@ -1004,6 +1004,7 @@ def test_pending_writes_do_not_escape_on_close_or_timeout(skill_root, tmp_path, 
       start.onclick = () => {
         const send = () => fetch('/api/submit', {method:'POST', keepalive:true});
         send().catch(send);
+        fetch(new Request('/api/submit', {method:'POST', keepalive:true})).catch(send);
         const xhr = new XMLHttpRequest();
         xhr.open('POST','/api/submit');
         xhr.onerror = send;
@@ -1013,14 +1014,14 @@ def test_pending_writes_do_not_escape_on_close_or_timeout(skill_root, tmp_path, 
     monkeypatch.setenv('EXPLORE_HANG_MS', '7000')
     step = dict(function='save', outcome='pending',
                 respond=[dict(endpoint='POST /api/submit', pending=True, required=True)],
-                checks=[dict(request='POST /api/submit', count=2)])
+                checks=[dict(request='POST /api/submit', count=3)])
     cases = [dict(id=label, source='function', scenario=dict(steps=[step]),
                   actions=[dict(begin=0), dict(click='#start'), dict(wait=delay), dict(checkpoint=0)])
              for label,delay in [('normal', 250), ('timeout', 500000)]]
     rows, states = explore(skill_root, tmp_path, base, route, cases)
     normal = rows['function:normal']['trace']
-    assert normal['checkpoints'][0]['checks'][0]['actual'] == 2
-    assert [q['status'] for q in normal['requests']] == ['pending', 'pending']
+    assert normal['checkpoints'][0]['checks'][0]['actual'] == 3
+    assert [q['status'] for q in normal['requests']] == ['pending'] * 3
     sid = rows['function:timeout']['outcome'].split(':')[-1]
     assert any(item['check'] == 'unresponsive' for item in states[sid]['problems'])
     assert not writes
@@ -1054,3 +1055,224 @@ def test_null_response_return_to_login_keeps_one_finding(skill_root, tmp_path, s
     problems = [p for p in state['problems'] if p['check']=='raw-value']
     assert len(problems)==1 and problems[0]['taskImpact']=='invalid-data-to-login'
     assert '登录' in problems[0]['detail'] and 'Unexpected null response' in problems[0]['detail']
+
+
+def test_transition_pipeline_uses_only_click_evidence(skill_root, tmp_path, site, monkeypatch):
+    from argparse import Namespace
+    import sys
+    from scripts._lib import load_json, write_json
+    from scripts.state_sequences import run
+
+    base, writes = site
+    route = "/transitions.html"
+    monkeypatch.setitem(PAGES, route, """
+        <button id="a" onclick="panel.hidden=false">A</button>
+        <div role="dialog" id="panel" hidden><input value="draft"><button id="b" onclick="send('x')">B</button>
+        <button id="d" onclick="send(++n)">D</button></div>
+        <button id="c" onclick="fetch('/api/items')">C</button>
+        <script>let n=0; fetch('/api/items');
+        function send(v){fetch('/api/submit',{method:'POST',body:JSON.stringify({v})})
+          .then(r=>{if (r.ok) panel.hidden=true})}</script>""")
+    # The only inputs are standard breadth candidates and their real replay reports.
+    cfg = tmp_path / "config.explore.json"
+    write_json(cfg, dict(base=base, pages=[route], settle=300))
+    paths = ["a", "ab", "ad", "c"]
+    clicks = tmp_path / "3-checklist/clicks.json"
+    write_json(clicks, {route: [dict(id=p, source="click", kind="click",
+                                     actions=[dict(click="#" + x) for x in p]) for p in paths]})
+    subprocess.run(["node", "tools/explore.js", "--config", cfg, "--pages", route,
+                    "--out", tmp_path / "5-render/clicks", "--fast", "--no-freeze", "--no-checklist",
+                    "--action-followups", "--commit-evidence", "--candidates", clicks], cwd=skill_root, check=True)
+    # The replay can start with a paused browser clock before a control has
+    # mounted. Only advance before the first action, never repeat a click.
+    monkeypatch.setitem(PAGES, route, PAGES[route] + """
+        <script>const aButton=document.querySelector('#a');aButton.hidden=true;
+        setTimeout(()=>aButton.hidden=false, 1100)</script>""")
+    out = tmp_path / "sequences"
+    run(Namespace(from_run=tmp_path, out=out, limit=0, jobs=4, stage="run", node_modules=None))
+    results = load_json(out / "results.json")
+    assert not writes
+    assert results["counts"].get("candidate") == 1
+    assert len(results["reviewGroups"]) == 1
+    perf = load_json(out / "render/performance.json")
+    cases = load_json(out / "candidates.json")[route]
+    assert perf["overlappedTransitions"] == len(cases) and perf["peak"] <= 4
+    report, = load_json(out / "render/report.json")
+    assert [r["id"] for r in report["candidates"]] == ["transition:" + c["id"] for c in cases]
+    assert all((out / "render/transitions_html" / cp["image"]).is_file()
+               for row in report["candidates"] for cp in row["trace"]["checkpoints"])
+    assert any(r.get("firstControlWaitMs") for r in load_json(out / "render/report.json")[0]["candidates"])
+    edges = {e["id"]: e for e in load_json(out / "graph.json")["edges"]}
+    issue, = [p for p in results["pairs"] if p["status"] == "candidate"]
+    assert [edges[k]["action"]["click"] for k in issue["path"]] == ["#a", "#b", "#b"]
+    assert any(p["status"] == "observed" and p["mode"] == "late" for p in results["pairs"])
+    assert any(p["status"] == "observed" and p["mode"] == "pending"
+               and edges[p["path"][-1]]["action"]["click"] == "#d" for p in results["pairs"])
+
+    # The integrated path reads the same browser evidence without a function
+    # graph or a business contract. A limit counts pairs, not browser paths.
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/Page.vue").touch()
+    project = tmp_path / "project.json"
+    write_json(project, dict(root=".", base=base, pages={route: "src/Page.vue"}, settle=300))
+    write_json(tmp_path / "1-inventory/inventory.json", dict(units=[]))
+    subprocess.run([sys.executable, "main.py", "run", "--config", project, "--out", tmp_path,
+                    "--from", "depth", "--skip-llm", "--depth-limit", "1", "--profile-render"],
+                   cwd=skill_root, check=True)
+    depth = load_json(tmp_path / "summary.json")["depth"]
+    assert depth["mode"] == "transitions" and depth["replays"] == 2
+    assert depth["evidence"] == dict(selected=1, completed=1, reviewable=1)
+    assert depth["budgetSkipped"] == len(results["pairs"]) - 1 and not depth["timeSkipped"]
+    assert (tmp_path / depth["folder"] / "render/timing.json").is_file()
+    assert not writes and not (tmp_path / "functional").exists()
+
+
+def test_transition_guard_needs_persistent_visible_block(skill_root, tmp_path, site, monkeypatch):
+    base, writes = site
+    route = "/protection.html"
+    monkeypatch.setitem(PAGES, route, """
+    <button id="lock" onclick="this.disabled=true;fetch('/api/submit',{method:'POST'})">save</button>
+    <button id="brief" onclick="this.disabled=true;setTimeout(()=>this.disabled=false,850);
+      fetch('/api/submit',{method:'POST'})">retry</button>
+    <script>fetch('/api/items')</script>""")
+
+    def trial(selector):
+        steps = [dict(function="e", outcome="click", checks=[],
+                      respond=[dict(endpoint="POST /api/submit",pending=True)]) for _ in range(2)]
+        button = "#" + selector + ':not([disabled]):not(.is-disabled):not([aria-disabled="true"])'
+        return dict(source="transition", id=selector, scenario=dict(transition=True,steps=steps),
+                    actions=[dict(begin=0),dict(click=button),dict(checkpoint=0),
+                             dict(begin=1),dict(click=button,follow=True),dict(checkpoint=1)])
+
+    rows, _ = explore(skill_root, tmp_path, base, route, [trial("lock"), trial("brief")], step_evidence=True)
+    assert not writes
+    for key in rows:
+        assert not rows[key]["actionErrors"]
+    locked = rows["transition:lock"]["trace"]
+    guard = locked["checkpoints"][1]["guard"]
+    assert guard["kind"] == "disabled" and guard["confirmedMs"] >= 600
+    assert not any(r["step"] == 1 for r in locked["requests"])
+    brief = rows["transition:brief"]["trace"]
+    assert "guard" not in brief["checkpoints"][1]
+    assert any(r["step"] == 1 for r in brief["requests"])
+
+
+def test_transition_separates_automatic_retries_from_clicks(skill_root, tmp_path, site, monkeypatch):
+    base, writes = site
+    route = "/retry-clock.html"
+    monkeypatch.setitem(PAGES, route, """
+    <button id="read">read</button>
+    <script>
+    let n=0;
+    async function send() {
+      const r = await fetch('/api/items?id=1&_t='+Date.now());
+      if (!r.ok && ++n < 3) setTimeout(send, 1000);
+    }
+    read.onclick=send; fetch('/api/items');
+    </script>""")
+    key = "GET /api/items"
+    steps = [dict(function="e", outcome="failure", checks=[], respond=[dict(endpoint=key,status=500)]),
+             dict(function="e", outcome="click", checks=[], respond=[])]
+    case = dict(source="transition", id="auto", scenario=dict(transition=True,steps=steps),
+                actions=[dict(begin=0), dict(click="#read"), dict(checkpoint=0),
+                         dict(begin=1), dict(click="#read",follow=True), dict(checkpoint=1)])
+    rows, _ = explore(skill_root, tmp_path, base, route, [case], step_evidence=True)
+    trace = rows["transition:auto"]["trace"]
+    assert not writes and not trace["blocked"]
+    events = [r for r in trace["requests"] if r["step"] >= 0]
+    assert [r["step"] for r in events] == [0, 0, 0, 1]
+    assert [r.get("serialRetry",False) for r in events] == [False, True, True, False]
+    assert trace["checkpoints"][0]["retryWindow"]["quietMs"] >= 1600
+
+
+def test_transition_query_and_reopen_with_identical_final_screens(tmp_path, site, monkeypatch):
+    from argparse import Namespace
+    from scripts._lib import load_json, write_json
+    from scripts.state_sequences import run
+    from scripts.transition_probes import STALE, RESIDUE
+
+    base, writes = site
+    route = "/variations.html"
+    monkeypatch.setitem(PAGES, route, """
+        <div><input id="term"><button id="search" onclick="load()">Search</button></div>
+        <table><tbody><tr><td id="cell"></td></tr></tbody></table>
+        <button id="open" onclick="panel.hidden=false">Edit</button>
+        <div role="dialog" id="panel" hidden><input id="draft">
+        <button id="cancel" onclick="panel.hidden=true">Cancel</button></div>
+        <script>
+          async function load(){
+            const r = await fetch('/api/items?name='+term.value);
+            if (r.ok) cell.textContent=(await r.json()).data[0].name;
+          }
+          load();
+        </script>""")
+    write_json(tmp_path / "config.explore.json", dict(base=base, pages=[route], settle=300))
+    write_json(tmp_path / "3-checklist/blocks.json", dict(pages={route: dict(buttons=[
+        dict(label="Search", apis=["GET /items"], action=dict(click="#search")),
+        dict(label="Cancel", inside="u1", action=dict(click="#cancel"))])}))
+    write_json(tmp_path / "0-record/report.json", [dict(route=route, stable=True,
+               seeds=[dict(key="GET /api/items", status=200, json=True, arrays=["data"])])])
+    write_json(tmp_path / "3-checklist/clicks.json", {route: [dict(id="edit", actions=[dict(click="#open")])]})
+    url = base + route
+    write_json(tmp_path / "5-render/clicks/report.json", [dict(route=route, url=url, finalUrl=url, stable=True,
+               states=[dict(id="dialog", finalUrl=url)],
+               candidates=[dict(id="click:edit", outcome="new:dialog", units=["u1"])])])
+    out = tmp_path / "out"
+    run(Namespace(from_run=tmp_path, out=out, limit=0, jobs=4, stage="run", node_modules=None))
+    results = load_json(out / "results.json")
+    assert results["replays"] == 5  # two query comparisons share a control
+    assert results["counts"] == {"candidate": 2, "observed": 1}
+    assert {g["reason"] for g in results["reviewGroups"]} == {STALE, RESIDUE}
+    assert not writes
+
+
+def test_transition_releases_failure_after_dismissal(tmp_path, site, monkeypatch):
+    from argparse import Namespace
+    from scripts._lib import load_json, write_json
+    from scripts.state_sequences import run
+    from scripts.transition_probes import REOPENED
+
+    base, writes = site
+    route = "/dismiss.html"
+    monkeypatch.setitem(PAGES, route, """
+      <button id="open" onclick="panel.hidden=false">Edit</button>
+      <div id="panel" role="dialog" hidden><input value="draft">
+      <button id="save" onclick="saveDraft()">Save</button>
+      <button id="cancel" onclick="panel.hidden=true">Cancel</button></div>
+      <script>
+        fetch('/api/items');
+        async function saveDraft() {
+          const response=await fetch('/api/submit',{method:'POST',body:'draft'});
+          panel.hidden=response.ok;
+        }
+      </script>""")
+    url = base + route
+    write_json(tmp_path / "config.explore.json", dict(base=base, pages=[route], settle=300))
+    write_json(tmp_path / "3-checklist/blocks.json", dict(pages={route: dict(buttons=[
+        dict(label="Cancel", inside="u1", action=dict(click="#cancel"))])}))
+    write_json(tmp_path / "3-checklist/clicks.json", {route: [
+        dict(id="open", actions=[dict(click="#open")]),
+        dict(id="save", actions=[dict(click="#open"), dict(click="#save")])]})
+    api = "POST /api/submit"
+    write_json(tmp_path / "5-render/clicks/report.json", [dict(
+        route=route, url=url, finalUrl=url, stable=True, states=[dict(id="dialog", finalUrl=url)],
+        candidates=[dict(id="click:open", outcome="new:dialog", units=["u1"]),
+                    dict(id="click:save", outcome="same-as-baseline",
+                         commitEvidence=dict(fields=1, success=True, mockedWrites=[api])),
+                    dict(id="failure", controlId="click:save", followup=dict(step=2, applied=True,
+                                                                          recorded=False, key=api))])])
+    out = tmp_path / "out"
+    proposal = dict(path=["e1","e2","x1","e1"], trigger=2, endpoint=api, mode="late",
+                    expect="draft", hypothesis="old save closes new dialog")
+    write_json(tmp_path / "answer.json", [proposal, proposal])
+    run(Namespace(from_run=tmp_path, out=out, limit=0, jobs=4, stage="run", node_modules=None,
+                  llm_cmd=f"cat '{tmp_path / 'answer.json'}'", llm_paths=5))
+    results = load_json(out / "results.json")
+    pair, = [p for p in results["pairs"] if p["relation"] == "interrupt"]
+    assert pair["status"] == "candidate" and pair["reason"] == REOPENED
+    from scripts.transition_probes import DRAFT_CLOSED
+    assert results["planner"]["counts"] == {"candidate": 1}
+    assert results["planner"]["rejected"] == [dict(index=2, reason="duplicate")]
+    assert results["pairs"][-1]["reason"] == DRAFT_CLOSED
+    assert (out / "llm/render/dismiss_html/c02-step-7.png").is_file()
+    assert not writes

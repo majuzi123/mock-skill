@@ -222,6 +222,85 @@ def test_reviewers_side_by_side_get_separate_pages_and_lose_no_result(tmp_path, 
     assert json.loads(run([*script, "next-batch", *tail], tmp_path).stdout)["packets"] == [packets[3]]
 
 
+def test_single_page_batches_stay_fixed_on_resume(tmp_path):
+    from scripts.review_queue import batch_ids, next_batch, schedule
+
+    directory = tmp_path / "transition-packets"
+    entries = {}
+    for i in range(26):
+        tid = f"TR-{i:04d}"
+        entries[tid] = dict(transitionId=tid, status="pending")
+        write_json(directory / f"{tid}.json", dict(transitionId=tid, transition=dict(pageId="one"),
+                   imagesToInspect=["normal.png" if i != 12 else "different.png", f"{i}.png"]))
+    batches = batch_ids(entries, directory, 6)
+    assert [len(b) for b in batches] == [6, 6, 1, 6, 6, 1]
+    assert batches[2] == ["TR-0012"]
+    # Only two slots remain. A completed batch must not shift later IDs to a different worker.
+    def fetch(i):
+        return [p["transitionId"] for p in next_batch(entries, directory, 6, (i, 2))]
+    assert fetch(0) == batches[0] and fetch(1) == batches[1]
+    for tid in batches[0]:
+        entries[tid]["status"] = "pass"
+    assert fetch(0) == batches[2] and fetch(1) == batches[1]
+    for tid in batches[3] + batches[5] + batches[1][:2]:
+        entries[tid]["status"] = "pass"
+    plan = schedule(entries, directory, 6, 4)
+    assert plan == [[batches[4]], [batches[1][2:]], [batches[2]]]
+    assert len(schedule(entries, directory, 1, 4)) == 4
+
+
+def test_pipeline_parallel_same_page_and_fallback(tmp_path, skill_root):
+    import re
+    import shlex
+    import threading
+    from types import SimpleNamespace
+    from main import Pipeline
+
+    pipe = object.__new__(Pipeline)
+    pipe.args = SimpleNamespace(skip_llm=False, llm_cmd="test-reviewer", review_jobs=4,
+                                review_batch_size=6, legacy=False, review_all_rules=False, compact_review=True)
+    pipe.review = tmp_path / "review"
+    pipe.review_inputs = lambda: ([], [], [], None, "unchanged")
+    folder = pipe.review / "preview/run"
+    directory = folder / "transition-packets"
+    ids = [f"TR-{i:04d}" for i in range(13)]
+    for tid in ids:
+        write_json(directory / f"{tid}.json", dict(transitionId=tid, transition=dict(pageId="home"),
+                   imagesToInspect=["pages/home--正常态.png", f"pages/{tid}.png"], reviewRules=["UX-05"]))
+    write_json(folder / "transition-review-ledger.json",
+               dict(entries=[dict(transitionId=tid, status="pending") for tid in ids]))
+    write_json(pipe.review / "input-digest.json", "unchanged")
+    (pipe.review / "select.txt").write_text("")
+    barrier = threading.Barrier(3, timeout=20)
+    received = {}
+
+    def reviewer(step, prompt, tag=""):
+        commands = re.findall(r"`([^`]+)`", prompt.read_text())
+        fetch = shlex.split(next(c for c in commands if " next-batch " in c))
+        submit = shlex.split(next(c for c in commands if " submit-batch " in c))
+        if tag:
+            assert "--scheduled" in fetch and "--scheduled" in submit
+            barrier.wait()
+        batch = json.loads(run(fetch, tmp_path).stdout)["packets"]
+        received[tag] = [p["transitionId"] for p in batch]
+        if tag == "w1":
+            return 1
+        draft = tmp_path / f"{tag}-result.json"
+        write_json(draft, [dict(transitionId=p["transitionId"], imagesInspected=p["imagesToInspect"],
+                                ruleResults=[], verdict="pass", findings=[]) for p in batch])
+        submit[submit.index("<result-file>")] = str(draft)
+        assert run(submit, tmp_path).returncode == 0
+        assert not run(fetch, tmp_path).stdout
+        return 0
+
+    pipe.run_llm = reviewer
+    assert pipe.step_review() == "13 packets reviewed, 0 findings"
+    assert received == {"w0": ids[:6], "w1": ids[6:12], "w2": ids[12:], "": ids[6:12]}
+    assert load_json(folder / "coverage-report.json")["transitionCoverage"] == dict(total=13, reviewed=13)
+    pipe.run_llm = lambda *args: sys.exit("completed packets were resubmitted")
+    assert pipe.step_review() == "13 packets reviewed, 0 findings"
+
+
 def test_only_the_rules_that_are_not_satisfied_need_an_answer(tmp_path, skill_root):
     sys.path.insert(0, str(skill_root / "scripts"))
     from review_queue import validate

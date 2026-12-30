@@ -15,6 +15,15 @@ function matches(endpoint, key) {
   return parts.length === suffix.length && parts.every((s, i) => /^\{[^}]*\}$/.test(s) || s === suffix[i]);
 }
 
+// A cache-busting timestamp may change on each GET. Never use this relaxed
+// comparison to decide if two writes were identical.
+function retryUrl(req) {
+  const url = new URL(req.url());
+  if (req.method() === 'GET' && url.searchParams.getAll('_t').length === 1 &&
+      /^\d{13}$/.test(url.searchParams.get('_t'))) url.searchParams.set('_t', 'timestamp');
+  return url.href;
+}
+
 // Evaluated in Chromium. Compare visible error lines with the successful query so
 // unrelated static text such as "错误日志" does not count as failure feedback.
 function feedbackInPage() {
@@ -31,18 +40,24 @@ function resultBusyInPage() {
     getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).opacity !== '0');
 }
 
-async function clickGuard(page, action) {
+async function clickGuard(page, action, transition = false) {
   const selector = action.click.replaceAll(':not([disabled]):not(.is-disabled):not([aria-disabled="true"])', '');
   const button = page.locator(selector + ' >> visible=true');
   if (await button.count() !== 1) return;
-  return button.evaluate((el) => {
+  return button.evaluate((el, transition) => {
     if (el.matches(':disabled,[aria-disabled=true],.is-disabled')) return 'disabled';
     const r = el.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     if (hit?.closest('.el-loading-mask,.ant-spin-spinning,.vxe-grid.is--loading,[aria-busy=true]') && !el.contains(hit))
       return 'loading-mask';
+    if (transition) {
+      if (el.matches('.ant-btn-loading,.is-loading') && getComputedStyle(el).pointerEvents === 'none')
+        return 'loading-mask';
+      const dialog = hit?.closest('[role=dialog],dialog,.el-overlay,.ant-modal-wrap,.ant-modal-mask,.ant-drawer');
+      if (dialog && !dialog.contains(el)) return 'dialog';
+    }
     return null;
-  });
+  }, transition);
 }
 
 function replay(scenario, seeds) {
@@ -51,6 +66,8 @@ function replay(scenario, seeds) {
   let initiallyBusy, failureWindow;
   const requests = [];
   const tracked = new WeakMap();
+  // Exact equality stays in this replay. Never persist query values or bodies.
+  const previous = new Map();
   const completed = new Map();
   const writes = new Map();
   let clock, confirmation, refresh;
@@ -63,8 +80,12 @@ function replay(scenario, seeds) {
   };
   const blocked = [];
   const checkpoints = [];
+  const guards = new Map();
+  const retryWindows = new Map();
   const edits = new Map();
   const { fixture, steps } = scenario;
+  const probe = scenario.transition && (scenario.queryProbe || scenario.draftProbe || scenario.interrupt || scenario.pathProbe)
+    ? require('./transition-probes').probes(scenario, seeds) : null;
   const counts = new Map();
   const held = new Map();
   const serialized = new Map();
@@ -151,13 +172,26 @@ function replay(scenario, seeds) {
       obj != null && Object.hasOwn(obj, k) && JSON.stringify(obj[k]) === JSON.stringify(v));
     verified.set(ev, fieldChecks.filter((check) => subset(body, check.bodyFields) && subset(query, check.queryFields)));
     const spec = steps[step];
-    const rule = spec?.respond?.find((x) => matches(bind(x.endpoint), key) ||
-      (x.verifyTarget && fixture?.targetField && matches(x.endpoint, key)));
+    if (probe && spec?.query && scenario.queryProbe?.endpoint === key) {
+      const reply = probe.queryReply(key, body, query, spec, ev);
+      if (!reply) return blockedCall(ev, 'query input or response field not verified');
+      Object.assign(ev, { via: 'mock', status: reply.status });
+      return reply;
+    }
+    const rule = spec?.respond?.find((x) => scenario.transition ? x.endpoint === key :
+      matches(bind(x.endpoint), key) || (x.verifyTarget && fixture?.targetField && matches(x.endpoint, key)));
     if (rule) {
       const n = counts.get(rule) || 0;
       counts.set(rule, n + 1);
       const reply = rule.sequence ? rule.sequence[n] : rule;
       if (!reply) return blockedCall(ev, 'sequence exhausted');
+      if (scenario.transition && reply.recorded) {
+        const seed = seeds.get(key);
+        if (!seed || seed.json === undefined || seed.status < 200 || seed.status >= 300)
+          return blockedCall(ev, 'no successful JSON recording for transition');
+        Object.assign(ev, { via: 'mock', status: seed.status });
+        return { body: seed.json, status: seed.status, hold: reply.hold };
+      }
       Object.assign(ev, { via: 'mock', occurrence: n + 1, status: reply.pending ? 'pending' : reply.abort ? 'abort' : reply.status || 200 });
       if (scenario.editRecovery && (step === 1 || step === 2)) {
         const [first, corrected] = [steps[1], steps[2]].map((s) => s.checks.find((c) => c.bodyFields));
@@ -386,19 +420,42 @@ function replay(scenario, seeds) {
     if (edit?.outcome === 'clicked' && !requests.some((r) => r.step === index && /^(PUT|POST|PATCH) /.test(r.key) && r.via === 'mock')) {
       edit.validationBlocked = !!await page.locator('[role="dialog"]:visible :is(.el-form-item.is-error, .ant-form-item-has-error, [aria-invalid="true"], :invalid):visible').count();
     }
-    checkpoints.push({ ...state, ...(ux && { ux }), ...(edit && { edit }), function: s.function, outcome: s.outcome, objectId: record?.[fixture.id || 'id'], image, ...(stored && {imageSha256:stored.digest}), messages, checks });
+    const guard = guards.get(index);
+    if (probe) {
+      Object.assign(state, await probe.snapshot(page));
+      if (scenario.queryProbe) state.busy = await page.evaluate(resultBusyInPage);
+    }
+    if (retryWindows.has(index)) state.retryWindow = retryWindows.get(index);
+    checkpoints.push({ ...state, ...(guard && {guard}), ...(ux && { ux }), ...(edit && { edit }), function: s.function, outcome: s.outcome, objectId: record?.[fixture.id || 'id'], image, ...(stored && {imageSha256:stored.digest}), messages, checks });
     return png;
   }
   return {
-    answer, checkpoint,
+    answer, checkpoint, prepareProbe: probe?.prepare,
     observe(page, now) {
       clock = now;
       page.on('requestfinished', finished);
       page.on('requestfailed', (req) => {
-        if (tracked.get(req)?.status === 'abort') finished(req);
+        const ev = tracked.get(req);
+        if (scenario.transition && ev) ev.cancelled = true;
+        if (ev?.status === 'abort') finished(req);
       });
     },
-    track(req) { tracked.set(req, requests.at(-1)); },
+    track(req) {
+      const event = requests.at(-1);
+      tracked.set(req, event);
+      if (!scenario.transition || event.via !== 'mock') return;
+      const prior = previous.get(event.key);
+      if (prior && prior.event.step === event.step && event.status === 500 &&
+          prior.event.status === 500 && prior.event.finishedAtStep === event.step &&
+          retryUrl(prior.req) === retryUrl(req) &&
+          isDeepStrictEqual(prior.req.postDataBuffer(), req.postDataBuffer()))
+        event.serialRetry = true;
+      if (prior && prior.event.step === event.step - 1 && prior.event.status === 'pending' &&
+          prior.event.finishedAtStep == null && prior.req.url() === req.url() &&
+          isDeepStrictEqual(prior.req.postDataBuffer(), req.postDataBuffer()))
+        event.repeatedPending = true;
+      previous.set(event.key, { event, req });
+    },
     async confirmUX(page, i, wait) {
       if (scenario.editRecovery && i === 2 && requests.some((r) => r.step === i && r.draft === 'missing')) {
         await wait(3500);
@@ -454,6 +511,34 @@ function replay(scenario, seeds) {
     noteSubmitGuard(guard) {
       edits.set(step, { outcome: 'guarded', guard });
     },
+    async settleTransitionFailure(index, advanceBy) {
+      const key = steps[index].fail ? scenario.queryProbe.endpoint : steps[index].respond.find(r => r.status === 500)?.endpoint;
+      if (!key) return;
+      const attempts = () => requests.filter(r => r.step === index && r.key === key);
+      if (!attempts().length) return;
+      // Keep automatic retries in the original action. The following user
+      // action starts only after the last failed response has been quiet.
+      for (let elapsed = 0; elapsed <= 6400; elapsed += 400) {
+        const sent = attempts();
+        const last = sent.at(-1);
+        const quietMs = completed.has(last) ? clock() - completed.get(last) : 0;
+        if ((quietMs >= 1600 && (!steps[index].fail || elapsed >= 4800)) || elapsed === 6400) {
+          retryWindows.set(index, { attempts: sent.length, quietMs });
+          return;
+        }
+        await advanceBy(400);
+      }
+    },
+    async guardedTransition(page, action, settle) {
+      const kind = await clickGuard(page, action, true);
+      if (!kind) return false;
+      const start = clock();
+      await settle();
+      const confirmedMs = clock() - start;
+      if (confirmedMs < 600 || await clickGuard(page, action, true) !== kind) return false;
+      guards.set(step, {kind, confirmedMs});
+      return true;
+    },
     async waitForFailure(page, advanceBy) {
       // Poll in page time. Require a quiet interval after the last automatic
       // retry before a user retry can start. Bound long or endless retry loops.
@@ -486,7 +571,8 @@ function replay(scenario, seeds) {
     async pendingSubmitGuard(page, action) {
       if (!action.optional || !action.click || steps[step]?.outcome !== 'pending' ||
           (!scenario.repeatTransition && edits.get(step - 1)?.outcome !== 'clicked') ||
-          !requests.some((r) => r.step === step - 1 && r.status === 'pending')) return;
+          !requests.some((r) => r.step === step - 1 && (r.status === 'pending' ||
+            (scenario.pathProbe && r.status === 'held')))) return;
       return clickGuard(page, action);
     },
     async beforeSearch(page, action, settle) {

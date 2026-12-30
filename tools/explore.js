@@ -326,6 +326,17 @@ async function main() {
       hide(); document.addEventListener('DOMContentLoaded', hide);
     });
     if (functional) await ctx.addInitScript(observeUX);
+    if (replayOnly) await ctx.addInitScript(() => {
+      // Keep replay requests bound to this document. Chromium can detach a
+      // keepalive fetch from Playwright's route as the target is destroyed.
+      const fetch = window.fetch;
+      window.fetch = function (input, init) {
+        if (init?.keepalive || (input instanceof Request && input.keepalive)) {
+          init = { ...init, keepalive: false };
+        }
+        return fetch.call(this, input, init);
+      };
+    });
     // messages (toasts) disappear after about 3 s; one shown while the page loads is gone before the state is captured.
     // Keep the text of every message that was ever on the page.
     await ctx.addInitScript(() => {
@@ -561,6 +572,12 @@ async function main() {
             const reply = runtime.answer(keyOf(req), submitted, Object.fromEntries(new URL(req.url()).searchParams),
               failedReads.has(req.url()));
             runtime.track(req);
+            if (scenario?.pathProbe && reply.submitEnvelope) {
+              // Use the same synthetic envelope already accepted in the
+              // breadth commit probe. Model output never supplies a body.
+              reply.body = envelopeOf(seeds);
+              runtime.trace().requests.at(-1).synthetic = true;
+            }
             if (reply.hold) {
               runtime.hold(reply.hold, () => r.fulfill({ status: reply.status || 200, json: reply.body ?? {} }));
               return;
@@ -751,12 +768,14 @@ async function main() {
       // can precede even the first API call. Advance before any interaction, and
       // never replay an action or move the clock inside a timed scenario.
       let firstControlWaitMs = 0;
-      const first = mutate?.actions?.[0];
+      // A transition replay begins with a checkpoint boundary, then a click.
+      const first = mutate?.actions?.[scenario?.transition ? 1 : 0];
       const selector = first?.click || first?.hover || first?.fill?.[0];
-      if (vt && opt['light-explore'] && selector && !startupRequestSeen && !runtime &&
+      const quietStart = vt && selector && opt['light-explore'] && !startupRequestSeen && !runtime &&
           mutate.kind === 'none' && !mutate.key && !mutate.expect && !first.optional && !first.or &&
-          !mutate.actions.some(a => a.wait != null) && pageKey(page.url()) === pageKey(url)) {
-        const control = page.locator(selector).first();
+          !mutate.actions.some(a => a.wait != null);
+      if (vt && selector && (scenario?.transition || quietStart) && pageKey(page.url()) === pageKey(url)) {
+        const control = page.locator(scenario?.transition ? selector + ' >> visible=true' : selector).first();
         while (firstControlWaitMs < 1200 && pageKey(page.url()) === pageKey(url)) {
           if (await control.isVisible().catch(() => true)) break;
           timing?.phase('firstControlWait');
@@ -779,7 +798,7 @@ async function main() {
           }
           if (runtime && act.begin !== undefined) {
             await runtime.begin(page, act.begin);
-            if (act.begin === 1 && delayedRead) {
+            if (act.begin === (scenario.transition ? 2 : 1) && delayedRead) {
               // Never release before the initial write is pending and a real mask covers the button.
               const target = scenario.guardRelease;
               if (!deferredRead || await runtime.pendingSubmitGuard(page, target) !== 'loading-mask')
@@ -792,6 +811,11 @@ async function main() {
           }
           if (runtime && act.checkpoint !== undefined) {
             timing?.phase('uxObservation');
+            if (scenario.transition && (scenario.steps[act.checkpoint].outcome === 'failure' || scenario.steps[act.checkpoint].fail)) {
+              await runtime.settleTransitionFailure(act.checkpoint, ms =>
+                vt ? advance(page, idle, vt, ms, 200, 400) : page.waitForTimeout(ms));
+              if (pageKey(page.url()) !== expectedPage) throw Error('functional scenario left its starting page');
+            }
             if (scenario.steps[act.checkpoint].checks.some((c) => c.staleWithoutFeedback)) {
               await runtime.waitForFailure(page, (ms) => vt ? advance(page, idle, vt, ms, 1500, 500) : page.waitForTimeout(ms));
               if (pageKey(page.url()) !== expectedPage) throw Error('functional scenario left its starting page');
@@ -824,8 +848,19 @@ async function main() {
             act = act.resumeSearch;
           }
           if (runtime && act.release) await runtime.release(act.release);
+          if (scenario?.pathProbe && act.markDraft) await runtime.prepareProbe(page, act);
           if (runtime && act.rowEntry) await runtime.rowEntry(page, act.rowEntry);
           else if (runtime && act.editSubmit) await runtime.editSubmit(page, act.editSubmit, () => settle({ adaptive: false, action: true, held }));
+          else if (scenario?.transition && act.click) {
+            if (act.query || act.draft !== undefined) await runtime.prepareProbe(page, act);
+            // A disabled or covered target must not fall back to a different
+            // button with the same text, particularly on the second click.
+            if (act.follow && await runtime.guardedTransition(page, act, () =>
+                settle({ adaptive: false, action: true, held }))) continue;
+            if (pageKey(page.url()) !== expectedPage) throw Error('functional scenario left its starting page');
+            const target = page.locator(act.click + ' >> visible=true');
+            await target.first().click({ timeout: 1500 });
+          }
           else if (act.click) {
             if (runtime && await runtime.retryBlocked(page, act, () => settle({ adaptive: false, action: true, held }))) {
               skippedActions.push({ action: JSON.stringify(act).slice(0, 160), reason: 'retry blocked' });
@@ -1063,6 +1098,9 @@ async function main() {
     }, !!(lean && !opt['depth-seconds'] && !mutate));
 
     let seeds, base, noise, stable, baselineTries;
+    const transitionTasks = new Map();
+    const singleRoute = scenario => scenario.steps.every(s => s.route === undefined || s.route === route);
+    const scenarioInput = c => ({ key: null, kind: 'none', actions: c.actions || [], scenario: c.scenario });
     const htmlPath = path.join(dir, 'baseline.html');
     let cached = cache && fs.existsSync(cache) ? v8.deserialize(fs.readFileSync(cache)) : null;
     // The normal rendering cache has no record of failed external GETs.
@@ -1136,7 +1174,22 @@ async function main() {
         } else if (baselineTries === 1 && functionalOnly && !inventory.length && !rec.hung) {
           // Only an identical recording can replace the second baseline. Never
           // infer a pixel noise mask from a live/mock difference.
-          base = await open(seeds, null, 'baseline');
+          const preparing = open(seeds, null, 'baseline');
+          // The live recording is complete. These isolated replays need only
+          // its seeds. Keep the same scheduler, stability gate and shot order.
+          // No fixture, pruning or per-route budget may change the indices.
+          if (lean && opt['overlap-transitions'] && opt['no-freeze'] && jobs > 1 &&
+              active.length === 1 && !paths && !opt['depth-seconds'] &&
+              external[route].every(c => c.source === 'transition' && c.scenario.transition &&
+                !c.scenario.fixture && singleRoute(c.scenario))) {
+            external[route].forEach((c, i) => {
+              const shot = 'c' + String(i + 1).padStart(2, '0');
+              transitionTasks.set(i, open(seeds, scenarioInput(c), shot)
+                .then(run => ({run}), error => ({error})));
+            });
+            metrics.overlappedTransitions = transitionTasks.size;
+          }
+          base = await preparing;
           if (base.budgetSkipped) return skipRoute();
           if (rec.png && base.png?.equals(rec.png) && base.fp.tree === rec.fp.tree && base.fp.fullText === rec.fp.fullText) {
             again = rec;
@@ -1230,11 +1283,11 @@ async function main() {
         const base0 = { id, source: c.source || 'ext', kind: c.kind || 'custom', why: c.why || '', target: c.target || null, expect: c.expect || null };
         const actions = c.actions || [];
         if (c.scenario) {
-          if (c.scenario.steps.some((s) => s.route !== undefined && s.route !== route)) {
+          if (!singleRoute(c.scenario)) {
             invalid.push({ id, why: 'all steps must stay on a single page' });
             return;
           }
-          const mutate = { key: null, kind: 'none', actions, scenario: c.scenario };
+          const mutate = scenarioInput(c);
           if (c.scenario.fixture?.inferred) {
             try { mutate.runtime = replay(c.scenario, seeds); }
             catch (e) { invalid.push({ id, why: String(e.message) }); return; }
@@ -1385,7 +1438,7 @@ async function main() {
       if (shot && !shown.size) drop();
       for (const f of ok) cleared.set(f.c.id, shot && shown.size ? id : null);
     };
-    const prefetched = new Map();
+    const prefetched = new Map([...transitionTasks].map(([i, task]) => [candidates[i], task]));
     overlap = !!opt['overlap-screening'] && !paths?.[route] && !!opt['no-checklist'] && !opt['depth-seconds'] &&
       active.length === 1 && stable && jobs > 1 && candidates.every(c => c.source === 'shape' &&
         !c.expect && !c.target && !c.mutate.actions?.length && !c.mutate.scenario) &&
@@ -1632,7 +1685,7 @@ async function main() {
       runs[i] = null;
       if (run.riskSkipped) continue;
       if (run.budgetSkipped) {
-        skippedByBudget.push(cand.id.slice('function:'.length));
+        skippedByBudget.push(cand.id.slice(cand.source.length + 1));
         continue;
       }
       // Shown the same page as an earlier-finished candidate, so not frozen. When this one is the state that stays

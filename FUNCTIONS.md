@@ -1,5 +1,7 @@
 # 从功能图到单页面多步交互测试
 
+本文介绍可选的功能图模式。`main.py run` 默认使用[基于点击状态图的多步对照](PIPELINE.md#从实际点击记录生成多步对照)。在主流程中使用功能图，请传入 `--depth-mode functions`。
+
 `python3 main.py functions` 对配置中选定的 Vue 页面做功能级测试。先在功能图上选择可能违反业务预期的路径，再按路径查询按钮、条件和状态子图。一个表单可以同时属于新增和编辑。运行时执行真实 UI 操作，业务响应由每个场景独立的 Mock 提供。
 
 每个测试场景限定在一个页面内。可以一次选择多条路由并行执行，各页独立建图和验证。新增、编辑、弹窗切换、列表筛选、失败重试和请求乱序等操作可以在同一页内自由组合。
@@ -295,7 +297,7 @@ python3 main.py functions --config examples/vue3-element-admin.json \
 
 ## 渲染计时
 
-给 `functions --stage run` 或 `run` 加上 `--profile-render`。深度测试的计时保存在 `functional/render/timing.json`，广度测试的计时在各个 `5-render/<批次>/timing.json`。使用新输出目录可以避开已完成步骤的缓存。
+给 `functions --stage run` 或 `run --depth-mode functions` 加上 `--profile-render`。深度测试的计时保存在 `functional/render/timing.json`，广度测试的计时在各个 `5-render/<批次>/timing.json`。使用新输出目录可以避开已完成步骤的缓存。
 
 - 时间单位是宿主机实际经过的毫秒。浏览器虚拟时间快进不会放大计时。`wallMs` 是本次渲染器运行至生成计时报告的用时，含启动和登录等准备工作 `startupMs`。完整流程的步骤耗时另见 `state.json`。
 - `opens` 逐次记录路由、截图编号、任务类型、排队时间、执行耗时、超时标记、操作数和请求统计。一次打开可执行多个场景。`slotMs` 是这些任务占用并发名额的累计时间，等于互斥阶段 `phases` 之和。按阶段耗时除以 `slotMs` 计算工作量占比。

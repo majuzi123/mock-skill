@@ -33,7 +33,10 @@ def cli(config, monkeypatch, tmp_path):
 
 def test_default_profile_and_opt_out(cli):
     args = cli().args
+    assert not args.skip_llm and args.llm_paths == 5
+    assert not args.skip_llm and args.llm_paths == 5
     assert args.risk_driven and args.depth_all and args.page_seconds == 600
+    assert args.depth_mode == "transitions"
     assert args.compact_review and args.review_batch_size == 6
     assert all(getattr(args, flag) for flag in main.RISK_DEFAULTS)
     assert args.max_clicks == args.max_probe_clicks == args.max_fields == args.review_limit == 0
@@ -48,6 +51,139 @@ def test_default_profile_and_opt_out(cli):
     assert not cli("--no-risk-order").args.risk_stop
     assert not cli("--no-light-explore").args.stop_repeated_errors
     assert not cli("--no-request-activity").args.light_explore
+
+
+def test_default_model_command(cli, monkeypatch):
+    monkeypatch.setenv("WEBDETECTOR_LLM_CMD", "local-review")
+    assert cli().args.llm_cmd == "local-review"
+    assert cli("--llm-cmd", "explicit").args.llm_cmd == "explicit"
+    assert cli("--skip-llm").args.llm_cmd is None
+    assert cli("--llm-paths", "0").args.llm_cmd == "local-review"
+
+
+def test_default_graph_handoff_resumes_in_place(cli, monkeypatch):
+    from scripts import state_sequences
+    monkeypatch.delenv("WEBDETECTOR_LLM_CMD", raising=False)
+    graph = dict(route="/page", edges=[dict(id="e1", action=dict(click="#button"), prefix=[],
+                 start="root", to="root", requests={"GET /rows": True}, submits=[], source="search", units=[])])
+    monkeypatch.setattr(state_sequences, "graph_from_run", lambda _: graph)
+    rendered = []
+
+    def render(args, pipeline, graph, selected, out, budget, start):
+        rendered.append(out)
+        state_sequences.compile_cases(graph, selected)
+        return dict(stable=True, candidates=[])
+
+    monkeypatch.setattr(state_sequences, "_render", render)
+
+    def attempt(*flags):
+        pipe = cli("--from", "depth", "--to", "depth", *flags)
+        pipe.preflight = lambda: None
+        return pipe, pipe.run_steps()
+
+    pipe, code = attempt()
+    folder = pipe.out / "transitions"
+    assert code == main.WAITING and not rendered and "depth" not in pipe.state["done"]
+    assert (folder / "llm/prompt.md").is_file()
+    assert attempt()[1] == main.WAITING
+    (folder / "llm/answer.json").write_text("[]")
+    pipe, code = attempt()
+    assert code == 0 and rendered == [folder]
+    assert pipe.state["done"]["depth"]["options"]["graph_planner"] == [5, "handoff"]
+    assert not state_sequences.awaiting_answer(folder)
+    assert attempt("--skip-llm")[1] == 0
+    assert attempt("--llm-paths", "0")[1] == 0
+    assert not (pipe.out / "transitions-2/llm").exists()
+    assert not (pipe.out / "transitions-3/llm").exists()
+
+
+def test_default_model_command(cli, monkeypatch):
+    monkeypatch.setenv("WEBDETECTOR_LLM_CMD", "local-review")
+    assert cli().args.llm_cmd == "local-review"
+    assert cli("--llm-cmd", "explicit").args.llm_cmd == "explicit"
+    assert cli("--skip-llm").args.llm_cmd is None
+    assert cli("--llm-paths", "0").args.llm_cmd == "local-review"
+
+
+def test_default_graph_handoff_resumes_in_place(cli, monkeypatch):
+    from scripts import state_sequences
+    monkeypatch.delenv("WEBDETECTOR_LLM_CMD", raising=False)
+    graph = dict(route="/page", edges=[dict(id="e1", action=dict(click="#button"), prefix=[],
+                 start="root", to="root", requests={"GET /rows": True}, submits=[], source="search", units=[])])
+    monkeypatch.setattr(state_sequences, "graph_from_run", lambda _: graph)
+    rendered = []
+
+    def render(args, pipeline, graph, selected, out, budget, start):
+        rendered.append(out)
+        state_sequences.compile_cases(graph, selected)
+        return dict(stable=True, candidates=[])
+
+    monkeypatch.setattr(state_sequences, "_render", render)
+
+    def attempt(*flags):
+        pipe = cli("--from", "depth", "--to", "depth", *flags)
+        pipe.preflight = lambda: None
+        return pipe, pipe.run_steps()
+
+    pipe, code = attempt()
+    folder = pipe.out / "transitions"
+    assert code == main.WAITING and not rendered and "depth" not in pipe.state["done"]
+    assert (folder / "llm/prompt.md").is_file()
+    assert attempt()[1] == main.WAITING
+    (folder / "llm/answer.json").write_text("[]")
+    pipe, code = attempt()
+    assert code == 0 and rendered == [folder]
+    assert pipe.state["done"]["depth"]["options"]["graph_planner"] == [5, "handoff"]
+    assert not state_sequences.awaiting_answer(folder)
+    assert attempt("--skip-llm")[1] == 0
+    assert attempt("--llm-paths", "0")[1] == 0
+    assert not (pipe.out / "transitions-2/llm").exists()
+    assert not (pipe.out / "transitions-3/llm").exists()
+
+
+def test_depth_mode_compatibility(cli):
+    assert cli().args.llm_paths == 5
+    assert cli("--llm-paths", "0").args.llm_paths == 0
+    with pytest.raises(SystemExit):
+        cli("--llm-paths", "-1")
+    assert cli("--depth-mode", "functions").args.depth_mode == "functions"
+    for flags in (("--replay", "1"), ("--ground-missing",), ("--no-prefix-reuse",),
+                  ("--probe-guard-release",)):
+        assert cli(*flags).args.depth_mode == "functions"
+        with pytest.raises(SystemExit):
+            cli("--depth-mode", "transitions", *flags)
+    with pytest.raises(SystemExit):
+        cli("--depth-seconds", "601")
+    assert cli("--depth-seconds", "20").args.depth_mode == "transitions"
+
+
+def test_depth_without_requests_and_rerun_keep_distinct_reports(cli):
+    pipe = cli("--skip-llm", "--from", "depth")
+    pipe.preflight = lambda: None
+    assert pipe.run_steps() == 0
+    first = json.loads((pipe.out / "summary.json").read_text())["depth"]
+    assert first["mode"] == "transitions" and first["planned"] == first["replays"] == 0
+    assert first["folder"] == "transitions"
+    assert not (pipe.out / "functional").exists()
+    assert "未进行多步验证" in (pipe.out / "SUMMARY.md").read_text()
+    assert pipe.run_steps() == 0
+    assert (pipe.out / "transitions/REPORT.md").is_file()
+    assert "transitions-2/REPORT.md" in (pipe.out / "SUMMARY.md").read_text()
+    # A summary-only invocation must use the recorded mode, not this invocation's flags.
+    pipe = cli("--from", "summary", "--depth-mode", "functions")
+    pipe.preflight = lambda: None
+    assert pipe.run_steps() == 0
+    assert json.loads((pipe.out / "summary.json").read_text())["depth"]["folder"] == "transitions-2"
+
+
+def test_planner_respects_opt_out(cli):
+    for flags, expected in [([], True), (["--skip-llm"], False), (["--llm-paths", "0"], False)]:
+        pipe = cli("--llm-cmd", "false", "--from", "depth", "--to", "depth", *flags)
+        pipe.preflight = lambda: None
+        assert pipe.run_steps() == 0
+        done = pipe.state["done"]["depth"]
+        assert ("graph_planner" in done["options"]) == expected
+        assert (pipe.out / done["folder"] / "llm/context.json").exists() == expected
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -75,6 +211,7 @@ def test_risk_first_only_for_rules(cli):
     ("--click-depth", "7", "render-checklist"), ("--max-probe-clicks", "4", "links"),
     ("--no-action-followups", None, "render-checklist"),
     ("--no-probe-guard-release", None, "depth"), ("--no-depth", None, "summary"),
+    ("--depth-mode", "functions", "depth"),
 ])
 def test_resume_invalidates_changed_options_once(cli, flag, value, first):
     calls = []
@@ -158,3 +295,33 @@ def test_unlimited_clicks_include_entries_beyond_twenty_five(tmp_path, skill_roo
                         "--baseline", write("baseline", [{"route": "/page", "baselineUnits": []}]),
                         "--state", tmp_path / "graph", "--out", out, "--max", str(limit)], check=True)
         assert len(json.loads(out.read_text())["/page"]) == expected
+
+
+def test_compare_review_defaults_to_v4_with_opt_out(cli):
+    default = cli()
+    assert default.args.compare_review
+    prompt = default.review_prompt('0/2')
+    assert 'comparisonGroups' in prompt and prompt.count('--compare') == 2
+    assert 'Compare each state independently' not in prompt
+    assert prompt.index('Pass 1') < prompt.index('Pass 2') < prompt.index('contrastWith')
+    assert cli('--no-compact-review').args.compare_review
+    assert default.review_inputs()[-1] == cli('--compare-review').review_inputs()[-1]
+    independent = cli('--no-compare-review')
+    assert not independent.args.compare_review
+    assert 'contrastWith' not in independent.review_prompt()
+    assert 'Compare each state independently' in independent.review_prompt()
+    assert default.review_inputs()[-1] != independent.review_inputs()[-1]
+
+
+def test_compare_review_preserves_single_packet_and_skip_modes(cli):
+    for flags in [('--legacy',), ('--review-batch-size', '1')]:
+        pipe = cli(*flags)
+        assert not pipe.args.compare_review
+        assert 'next-batch' not in pipe.review_prompt()
+    skipped = cli('--skip-llm')
+    assert not skipped.args.compare_review
+    assert 'skipped' in skipped.step_review()
+    with pytest.raises(SystemExit):
+        cli('--compare-review', '--review-batch-size', '1')
+    with pytest.raises(SystemExit):
+        cli('--compare-review', '--legacy')

@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import review_queue as queue
+from . import review_comparison, review_queue as queue
 
 
 def digest(parts, paths=()):
@@ -21,15 +21,11 @@ def digest(parts, paths=()):
     return h.hexdigest()
 
 
-def batches(run, size):
+def batches(run, size, *, compare=False):
     directory = run / 'transition-packets'
-    groups = {}
-    for path in sorted(directory.glob('TR-*.json')):
-        packet = queue.load_json(path)
-        groups.setdefault(queue.group_key(packet), []).append(packet)
-    for group in groups.values():
-        for start in range(0, len(group), size):
-            yield group[start:start+size]
+    ids = (p.stem for p in directory.glob('TR-*.json'))
+    for batch in queue.batch_ids(ids, directory, size, compare=compare):
+        yield [queue.load_json(directory / f"{tid}.json") for tid in batch]
 
 
 def signature(run, packets, context):
@@ -50,13 +46,13 @@ def signature(run, packets, context):
     return h.hexdigest()
 
 
-def restore(root, previous, context, size, require_issue_key, findings_only):
+def restore(root, previous, context, size, require_issue_key, findings_only, *, compare=False):
     run = root / 'preview/run'
     ledger_path = run / 'transition-review-ledger.json'
     ledger = queue.load_json(ledger_path)
     entries = {e['transitionId']:e for e in ledger['entries']}
     saved = 0
-    for packets in batches(run, size):
+    for packets in batches(run, size, compare=compare):
         ids = [p['transitionId'] for p in packets]
         if any(entries[tid]['status'] != 'pending' for tid in ids):
             continue
@@ -70,17 +66,19 @@ def restore(root, previous, context, size, require_issue_key, findings_only):
                 continue
             try:
                 receipt = queue.load_json(record)
-                if receipt['ids'] != ids or receipt['signature'] != fingerprint:
+                if receipt.get('compare', False) != compare or receipt['ids'] != ids or receipt['signature'] != fingerprint:
                     continue
                 results = [queue.load_json(old / 'transition-results' / (tid+'.json')) for tid in ids]
                 if receipt['results'] != digest(results):
                     continue
-                if any(r['transitionId'] != tid or queue.validate(p,r,require_issue_key=require_issue_key,
-                           findings_only=findings_only) for tid,p,r in zip(ids,packets,results)):
+                peers = review_comparison.peers(packets) if compare else {}
+                if any(r['transitionId'] != tid or queue.validate(
+                        p, r, require_issue_key=require_issue_key, findings_only=findings_only,
+                        compare=compare, peers=peers.get(tid, ())) for tid, p, r in zip(ids, packets, results)):
                     continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-            queue.accept(run, ledger_path, ledger, entries, packets, results)
+            queue.accept(run, ledger_path, ledger, entries, packets, results, compare=compare)
             saved += len(ids)
             break
     return saved
