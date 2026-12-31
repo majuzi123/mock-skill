@@ -22,10 +22,11 @@ const { spawnSync } = require('child_process');
 
 const opt = {};
 { const a = process.argv.slice(2); for (let i = 0; i < a.length; i += 1) if (a[i].startsWith('--')) opt[a[i].slice(2)] = a[i + 1] && !a[i + 1].startsWith('--') ? a[i += 1] : true; }
-if (!opt.runs || !opt.out) { console.error('usage: node states-to-review.js --runs <dir>[,...] --out <review root> [--candidates f1,f2] [--inventory f] [--select f] [--no-cause]'); process.exit(2); }
+if (!opt.out || (!opt.runs && !opt.depth)) { console.error('usage: node states-to-review.js --runs <dir>[,...] --out <review root> [--depth <dir>] [--candidates f1,f2] [--inventory f] [--select f] [--no-cause]'); process.exit(2); }
 
 const SKILL = path.resolve(__dirname, '..');
 const out = path.resolve(opt.out);
+const depthDir = opt.depth ? path.resolve(opt.depth) : null;
 const pagesDir = path.join(out, 'preview/pages'); const runDir = path.join(out, 'preview/run');
 fs.mkdirSync(pagesDir, { recursive: true }); fs.mkdirSync(runDir, { recursive: true });
 const units = new Map();
@@ -90,9 +91,198 @@ function describe(c) {
   return { summary: s, requestAtAction, endpoint: key || null, actions: acts, proposerNote: p && p.why ? p.why : null };
 }
 
+function cleanText(value, limit = 180) {
+  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
+}
+
+function requestTimeline(trace) {
+  return (trace?.requests || []).map((r, index) => ({
+    index: index + 1,
+    step: r.step,
+    endpoint: r.key,
+    status: r.status,
+    via: r.via,
+    background: !!r.background,
+    hold: r.hold,
+    deliveredAtStep: r.deliveredAtStep,
+    finishedAtStep: r.finishedAtStep,
+    repeatedPending: !!r.repeatedPending,
+    cancelled: !!r.cancelled,
+  }));
+}
+
+function visibleTimeline(trace) {
+  return (trace?.checkpoints || []).map((cp, index) => ({
+    step: index + 1,
+    image: cp.image,
+    outcome: cp.outcome || null,
+    treeHash: cp.treeHash || null,
+    hash: cp.hash || null,
+    units: cp.units || [],
+    messages: cp.messages || [],
+    guard: cp.guard || null,
+    ux: cp.ux || null,
+  }));
+}
+
+function writeDepthPackets(reviewRoot, folder) {
+  if (!fs.existsSync(path.join(folder, 'results.json'))) return 0;
+  const results = JSON.parse(fs.readFileSync(path.join(folder, 'results.json'), 'utf8'));
+  const graph = JSON.parse(fs.readFileSync(path.join(folder, 'graph.json'), 'utf8'));
+  const pairs = (results.pairs || []).filter((p) => ['observed', 'candidate', 'guarded'].includes(p.status));
+  if (!pairs.length) return 0;
+  const rows = new Map();
+  for (const reportPath of [path.join(folder, 'render/report.json'), path.join(folder, 'llm/render/report.json')]) {
+    if (!fs.existsSync(reportPath)) continue;
+    for (const page of JSON.parse(fs.readFileSync(reportPath, 'utf8'))) {
+      for (const row of page.candidates || []) rows.set(row.id, row);
+    }
+  }
+  const route = graph.route;
+  const slug = route.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '') || 'root';
+  const edges = new Map([...(graph.edges || []), ...(graph.supplemental || [])].map((e) => [e.id, e]));
+  const rules = JSON.parse(fs.readFileSync(path.join(reviewRoot, 'preview/run/ux-rules.json'), 'utf8')).rules.map((r) => r.ruleId);
+  const pdir = path.join(reviewRoot, 'preview/run/transition-packets');
+  for (const file of fs.readdirSync(pdir)) if (file.startsWith('DR-')) fs.unlinkSync(path.join(pdir, file));
+  const packets = [];
+  const ledgerPath = path.join(reviewRoot, 'preview/run/transition-review-ledger.json');
+  const ledger = fs.existsSync(ledgerPath) ? JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) : { entries: [] };
+  ledger.entries = (ledger.entries || []).filter((e) => !String(e.transitionId).startsWith('DR-'));
+  let index = 0;
+  for (const pair of pairs) {
+    const armRows = {};
+    const traces = {};
+    for (const arm of ['control', 'probe']) {
+      const row = rows.get('transition:' + pair[arm]);
+      if (!row?.trace) break;
+      armRows[arm] = row;
+      traces[arm] = row.trace;
+    }
+    if (!traces.control || !traces.probe) continue;
+    index += 1;
+    const tid = `DR-${String(index).padStart(4, '0')}`;
+    const images = [];
+    const copyArm = (arm) => (traces[arm].checkpoints || []).map((cp, stepIndex) => {
+      if (!cp.image) return null;
+      const prefix = pair.origin === 'llm' ? 'llm/' : '';
+      const source = path.join(folder, prefix, 'render', slug, cp.image);
+      if (!fs.existsSync(source)) return null;
+      const target = `depth-${tid.slice(3)}-${arm}-${stepIndex + 1}.png`;
+      fs.copyFileSync(source, path.join(pagesDir, target));
+      const ref = `pages/${target}`;
+      if (!images.includes(ref)) images.push(ref);
+      return ref;
+    });
+    const controlImages = copyArm('control');
+    const probeImages = copyArm('probe');
+    if (!images.length) continue;
+    const pathEdges = (pair.path || []).map((eid, i) => {
+      const edge = edges.get(eid) || {};
+      return { step: i + 1, edgeId: eid, source: edge.source || null, action: edge.action || null, to: edge.to || null };
+    });
+    const actions = pathEdges.map((e) => e.action?.click || e.source || e.edgeId);
+    const visibleDiff = [];
+    const maxSteps = Math.max(traces.control.checkpoints?.length || 0, traces.probe.checkpoints?.length || 0);
+    for (let i = 0; i < maxSteps; i += 1) {
+      const a = traces.control.checkpoints?.[i] || null;
+      const b = traces.probe.checkpoints?.[i] || null;
+      const fields = [];
+      for (const field of ['outcome', 'hash', 'treeHash', 'guard']) {
+        if (JSON.stringify(a?.[field] ?? null) !== JSON.stringify(b?.[field] ?? null)) fields.push(field);
+      }
+      if (JSON.stringify(a?.units || []) !== JSON.stringify(b?.units || [])) fields.push('units');
+      if (JSON.stringify(a?.messages || []) !== JSON.stringify(b?.messages || [])) fields.push('messages');
+      if (fields.length) visibleDiff.push({ step: i + 1, fields, control: { outcome: a?.outcome, units: a?.units, guard: a?.guard }, probe: { outcome: b?.outcome, units: b?.units, guard: b?.guard } });
+    }
+    const guard = traces.probe.checkpoints?.map((cp, i) => cp.guard ? { step: i + 1, ...cp.guard } : null).find(Boolean) || null;
+    const actionTypes = [];
+    if (/query|older query|retry|chose/.test(String(pair.reason))) actionTypes.push('query');
+    if (pair.endpoint && /^(POST|PUT|PATCH|DELETE) /.test(pair.endpoint)) actionTypes.push('submit');
+    if (guard) actionTypes.push('operation');
+    const transition = {
+      id: tid,
+      type: 'depth-comparison',
+      pageId: slug,
+      action: `${pair.control} 对照 / ${pair.probe} 实验：${cleanText(pair.reason, 120)}`,
+      confidence: 'trace-backed',
+      depth: {
+        route, controlId: pair.control, probeId: pair.probe,
+        endpoint: pair.endpoint, status: pair.status, reason: pair.reason,
+        path: pair.path, relation: pair.relation, mode: pair.mode,
+      },
+    };
+    const packet = {
+      schemaVersion: 1,
+      transitionId: tid,
+      reviewPriority: 'depth-comparison',
+      goalContext: [],
+      transition,
+      assertions: [],
+      imagesToInspect: images,
+      frozenPages: [],
+      reviewRules: rules,
+      interactionLogic: {
+        actionTypes: [...new Set(actionTypes)],
+        checks: [
+          '请求加载中或加载失败时，确认、提交、保存类按钮是否仍可点击，并给出与当前状态无关的校验提示',
+          '请求尚未结束时，同一操作或同一行按钮是否能重复发出写请求',
+          '列表加载中再次点击查询、重置或切换筛选，是否可能出现新响应先返回、旧响应后返回覆盖新结果',
+        ],
+      },
+      depthEvidence: {
+        page: route,
+        controlId: pair.control,
+        probeId: pair.probe,
+        endpoint: pair.endpoint,
+        operationPath: pathEdges,
+        control: { screenshots: controlImages, checkpoints: visibleTimeline(traces.control), requests: requestTimeline(traces.control), actionErrors: armRows.control.actionErrors || [] },
+        probe: { screenshots: probeImages, checkpoints: visibleTimeline(traces.probe), requests: requestTimeline(traces.probe), actionErrors: armRows.probe.actionErrors || [] },
+        visibleDifference: visibleDiff,
+        guard,
+        rootCause: {
+          page: route,
+          endpoint: pair.endpoint,
+          operations: actions,
+          phenomenon: cleanText(pair.reason, 120),
+        },
+      },
+      instructions: [
+        '必须实际读取 imagesToInspect 中两组逐步截图的 PNG 像素；同一编号分别对应对照组和实验组。',
+        '把 control 与 probe 的每一步请求时序、截图、操作错误和受限原因对齐检查；不要只看最后一张图。',
+        '只有两组证据能证明同一可观察原因时才能报 finding；请求无法隔离、动作不完整或证据不足时不能推断产品问题。',
+        '重点核查：加载中或失败时提交类按钮仍可点击且只给无关校验提示；请求未结束时重复写；查询/重置/筛选并发导致旧响应覆盖新结果。',
+        'finding 必须新增 depthTrace，原样抄入 depthEvidence 的 controlId、probeId、endpoint、operationPath，并在 screenshots 中引用本包实际检查过的图片；evidence 同时引用对应截图，并沿用该根因的 issueKey。',
+      ],
+      requiredOutput: {
+        verdict: ['pass', 'finding', 'insufficient-evidence', 'needs-runtime-check'],
+        depthFindingTrace: ['depthTrace.controlId', 'depthTrace.probeId', 'depthTrace.endpoint',
+          'depthTrace.operationPath', 'depthTrace.screenshots'],
+      },
+    };
+    fs.writeFileSync(path.join(pdir, `${tid}.json`), JSON.stringify(packet, null, 2) + '\n');
+    packets.push(transition);
+    ledger.entries.push({ transitionId: tid, status: 'pending', findings: [] });
+  }
+  // Always persist the ledger after removing stale DR-* entries. An empty
+  // depth result must not leave queued packets that no longer exist on disk.
+  fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2) + '\n');
+  if (packets.length) {
+    const transitionsPath = path.join(reviewRoot, 'preview/run/transitions.json');
+    const doc = fs.existsSync(transitionsPath) ? JSON.parse(fs.readFileSync(transitionsPath, 'utf8')) : { transitions: [] };
+    doc.transitions = [...(doc.transitions || []).filter((t) => !String(t.id).startsWith('DR-')), ...packets];
+    fs.writeFileSync(transitionsPath, JSON.stringify(doc, null, 2) + '\n');
+    const coveragePath = path.join(reviewRoot, 'preview/run/coverage-report.json');
+    const coverage = fs.existsSync(coveragePath) ? JSON.parse(fs.readFileSync(coveragePath, 'utf8')) : { schemaVersion: 1 };
+    coverage.transitionCoverage = { total: ledger.entries.length, reviewed: 0 };
+    coverage.depthStepCoverage = { total: pairs.reduce((n, p) => n + p.path.length, 0), reviewed: 0 };
+    fs.writeFileSync(coveragePath, JSON.stringify(coverage, null, 2) + '\n');
+  }
+  return packets.length;
+}
+
 const nodes = []; const causes = {}; let nStates = 0;
 const byPage = new Map();
-for (const run of String(opt.runs).split(',')) {
+for (const run of String(opt.runs || '').split(',').filter(Boolean)) {
   const label = path.basename(path.resolve(run));
   for (const page of fs.readdirSync(run).sort()) {
     const rf = path.join(run, page, 'report.json');
@@ -167,4 +357,6 @@ for (const f of fs.readdirSync(pdir)) {
   }
   fs.writeFileSync(path.join(pdir, f), JSON.stringify(p, null, 2) + '\n');
 }
-console.log(`pages=${nodes.length} states=${nStates} packets=${fs.readdirSync(pdir).length} withCause=${withCause} -> ${out}`);
+let depthPackets = 0;
+if (depthDir) depthPackets = writeDepthPackets(out, depthDir);
+console.log(`pages=${nodes.length} states=${nStates} packets=${fs.readdirSync(pdir).length} depthPackets=${depthPackets} withCause=${withCause} -> ${out}`);

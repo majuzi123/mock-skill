@@ -43,19 +43,40 @@ def family(packet):
 
 
 def pack(packets, size):
-    """Keep families together when possible, never spend extra batches on padding."""
+    """Keep families together while giving multi-image depth packets small batches."""
+    by_id = {packet['transitionId']: packet for packet in packets}
+
+    def capacity(packet):
+        if not packet.get('depthEvidence'):
+            return size
+        images = len(packet.get('imagesToInspect') or [])
+        checkpoints = max(
+            len((packet.get('depthEvidence') or {}).get(arm, {}).get('checkpoints') or [])
+            for arm in ('control', 'probe')
+        )
+        return min(size, 1 if images > 6 or checkpoints > 4 else 2)
+
     groups = defaultdict(list)
     for packet in packets:
         tid = packet['transitionId']
         groups[family(packet) or ('single', tid)].append(tid)
-    bins = [[] for _ in range((len(packets) + size - 1) // size)]
+    chunks = []
     for ids in sorted(groups.values(), key=len, reverse=True):
-        while ids:
-            fits = [b for b in bins if len(b) + len(ids) <= size]
-            target = max(fits, key=len) if fits else min(bins, key=len)
-            take = size - len(target)
-            target.extend(ids[:take])
-            ids = ids[take:]
+        limit = min(by_id[tid].get('_packCapacity', capacity(by_id[tid])) for tid in ids)
+        chunks.extend(ids[index:index + limit] for index in range(0, len(ids), limit))
+    bins = []
+    limits = []
+    for chunk in sorted(chunks, key=len, reverse=True):
+        need = len(chunk)
+        fits = [index for index, row in enumerate(bins)
+                if len(row) + need <= min(limits[index], *(capacity(by_id[tid]) for tid in chunk))]
+        if fits:
+            index = max(fits, key=lambda item: len(bins[item]))
+            bins[index].extend(chunk)
+            limits[index] = min(limits[index], *(capacity(by_id[tid]) for tid in chunk))
+        else:
+            bins.append(list(chunk))
+            limits.append(min(capacity(by_id[tid]) for tid in chunk))
     return bins
 
 

@@ -78,6 +78,8 @@
 | 脚本 | 作用 | 确定性 | 已知限制 |
 |---|---|---|---|
 | `scripts/build_review.py` | 构建 nodes/edges/actions + HTML | 确定性 | 输入缺失会留下证据缺口 |
+| `scripts/proposal_audit.py` | 把模型目标、候选、浏览器执行和内容块命中逐目标对账，生成二轮补提去重结果 | 确定性 | 需要 targets、候选、skipped 和渲染报告；不判断业务正确性 |
+| `scripts/quality_metrics.py` | 汇总提案、深度、审查、时间与稳定性指标，并归并页面/接口/操作/现象根因 | 确定性 | 不代替人工核查，误报抽样需要人工填写 |
 | `scripts/review_method.py` | 生成规则、转换、packet | 确定性生成 | 结论由 Agent 填写 |
 | `scripts/ai_inputs.py` | 生成 evidence cards、journeys、coverage | 确定性 | 依赖输入完整性 |
 | `scripts/review_queue.py` | 领取 packet、校验结果、写回 | 确定性校验 | 不能判断业务对错 |

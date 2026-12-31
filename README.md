@@ -133,10 +133,13 @@ python3 main.py functions --config "$CFG" --route /users \
 | 哪些状态触发了异常，怎样复现 | `6-checks/page-problems.json`、`6-checks/relations.json` 和 `5-render/` 下的报告与截图 |
 | 哪些点击被组合成多步对照 | `transitions/graph.json`、`transitions/pairs.json` |
 | 模型补充了哪些路径 | `transitions/llm/planning.json` 记录接纳和拒绝情况。有效路径与逐步证据见 `llm/pairs.json` 和 `llm/render/report.json` |
+| 模型提案为什么没命中 | `4-propose/proposal-ledger.json` 逐目标记录提出、执行、动作错误、内容块命中和未命中原因；`supplement-decision.json` 记录二轮补提预算与去重 |
 | 具体看到了什么，哪些受限或未执行 | `transitions/REPORT.md`、`transitions/results.json` 和 `transitions/render/report.json` |
 | 可选功能图模式的假设及断言 | `functional/GRAPH.md`、`functional/FUNCTIONS.md`、`functional/skipped.json` |
 | 模型走查报告了什么 | 启用模型后查看 `7-review/preview/run/ai-findings.json` |
+| 深度对照怎样进入模型审查 | `7-review/preview/run/transition-packets/DR-*.json` 保存两组逐步截图、请求时序、操作错误、受限原因和可见差异；finding 的 `depthTrace` 指回对照编号、路径、接口和截图 |
 | 哪些状态出现了同一个问题 | V4 的归并结果、对照截图和表格待核查线索见 `7-review/preview/run/comparison-findings.json` |
+| 质量、耗时和稳定性指标 | `summary/quality-metrics.json` 单列提案转化、内容块命中、深度可复核率、失败原因、整轮跨度、自动累计时间、模型审查耗时和调用批次 |
 
 `observed` 表示完成观察，`candidate` 表示有待复核的现象。`guarded` 表示两次采样都确认控件受限，未执行该次点击。`inconclusive` 表示证据不足，`skipped` 表示因时间预算跳过。对照数为零时本页未做多步验证。重新执行深度阶段会另建 `transitions-2/` 等目录，请跟随 `SUMMARY.md` 的链接查看本次证据。
 
@@ -165,6 +168,7 @@ python3 main.py restore --config "$CFG"
 | `--depth-mode` | 默认 `transitions`。指定 `functions` 使用原功能图方案。旧命令的自动选择规则见 [PIPELINE.md](PIPELINE.md#时间数量和覆盖范围) |
 | `--depth-limit N` | 默认 0，执行全部可用对照。正整数限制对照组数，`--no-depth` 只做广度探索 |
 | `--depth-seconds N` | 软预算到期后只完成已启动的组，仍受单页硬时限约束 |
+| `--propose-supplement-budget N` | 首轮提案命中率低时，第二轮定向补提最多覆盖 N 个未命中目标；默认 8，0 关闭 |
 | `--review-limit N` | 默认 0，全部可审查状态进入模型走查队列。正整数限制异常状态数量，正常页另计 |
 | `--no-compare-review` | 关闭默认的 V4 状态对比，保留独立走查。`--legacy` 或 `--review-batch-size 1` 自动使用逐包走查 |
 | `--review-batch-size N` | 同一页面、同一基准截图的审查包分批处理，默认每批最多 6 个 |
@@ -173,7 +177,7 @@ python3 main.py restore --config "$CFG"
 
 例如同一页面、同一基准截图有 24 个待审包时，默认分成 4 批。配置代理命令后，4 批可同时走查。只想运行程序检查时可指定 `--skip-llm`。
 
-默认单页模式会把整页点击图和已测路径交给模型，最多补充 5 组新对照。配置代理命令后，规划与规则回放并行。`--llm-paths 0` 只关闭这项规划。也可[单独导出规划提示或回放已有路径](PIPELINE.md#整页点击图的模型规划)。功能图模式仍可用 `main.py functions --strategy hybrid` 或 `--strategy llm`。
+默认单页模式会把整页点击图和已测路径交给模型，最多补充 5 组新对照。配置代理命令后，规划与规则回放并行。`--llm-paths 0` 只关闭这项规划。模型补充提案先做目标台账和可执行性检查；低命中页面可再做一次有预算、去重的定向补提。也可[单独导出规划提示或回放已有路径](PIPELINE.md#整页点击图的模型规划)。功能图模式仍可用 `main.py functions --strategy hybrid` 或 `--strategy llm`。
 
 遇到启动问题时，先检查 `NODE_PATH` 和 `PW_CHANNEL`。在 Linux 上若 Chromium 启动后立即退出，可尝试将仓库移到较短的可写路径。若页面被重定向或未录到接口，先查看 `0-record/` 中的正常页截图，再检查登录和接口配置。
 

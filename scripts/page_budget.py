@@ -35,6 +35,15 @@ def supervise(command, out, seconds):
                 os.killpg(proc.pid, sig)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                # Some restricted macOS sessions deny process-group signals
+                # even for a child created with start_new_session. Fall back
+                # to the direct child so a timed-out model command cannot
+                # survive the watchdog.
+                try:
+                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                except ProcessLookupError:
+                    break
             if sig == signal.SIGTERM:
                 time.sleep(grace)
         proc.wait()

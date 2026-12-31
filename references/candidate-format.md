@@ -8,6 +8,8 @@ the page look different to a user.
 
 Every candidate: { "id": "short-unique-name", "why": "one sentence: which source lines make you expect a different page" , ...one change..., "actions": [...] (optional) }
 
+For a model proposal that fills an unshown content block, also set `"target"` to the target unit ID (`"u12"`) or IDs (`"u12 u15"`). The renderer checks whether these targets are newly visible during this candidate; a target that was already visible on the baseline page is not a hit. Every proposed target must end in either a candidate or an explicit entry in the skipped file.
+
 The change is ONE of:
 - "endpoint": "GET /path", "pending": true                  -> that request never returns
 - "endpoint": "GET /path", "abort": true                    -> that request fails without any response (network error)
@@ -21,6 +23,13 @@ The change is ONE of:
 
 "actions" run after the page has loaded, in order: {"click": "<playwright selector>"} , {"fill": ["<selector>", "text"]}, {"hover": "<selector>"}, {"upload": ["<selector of the file input>", {"name": "users.xlsx", "text": "file content"}]}.
 
+Action scoping and fallback rules:
+
+- A click or field action may carry `"within": "<unique visible container selector>"`. The container must match exactly one visible element, and the control is searched only inside it. Use this for row actions such as edit/delete buttons that share the same text or class.
+- A click may carry `"or": "<fallback selector>"` only when the primary selector has no visible match and the fallback matches exactly one visible control. Never use `or` to choose between multiple same-name buttons, and never fall back when the primary selector has a visible disabled or ambiguous match.
+- Keep a sequence short and executable from the current state. Check each step before adding the next one; do not combine several independent assumptions into one long sequence. A missed/ambiguous selector is a proposal failure, not permission to click a different control.
+- Actions after an API request must remain attributable to their actual step. A recorded target request that appears again on a later click is checked again rather than silently treated as background traffic.
+
 Requests that only an interaction sends (saving a form, deleting a row, opening a detail) are NOT in seeds.json. By default they
 go to the project's own dev server and get whatever it answers. To decide the answer yourself, add to the candidate:
   "respond": [{"endpoint": "POST /api/v1/users", "status": 200, "body": {"code": "00000", "data": null, "msg": "ok"}}]
@@ -29,6 +38,8 @@ from a recorded response of the same project so that the request wrapper accepts
 above and with actions, or be used with actions only. Add `"exact": true` to an entry to answer only requests whose whole path
 matches the pattern (`{}` stands for one path segment); without it a path prefix is enough.
 Prefer text selectors such as "text=新增" or "button:has-text('Search')" or CSS selectors visible in the template.
+
+When `endpoint` is a target request and a click emits other requests too, the renderer keeps those other requests as background: a recorded response is replayed normally, while an unrecorded response remains pending and is never sent to the real backend. Do not invent a success body merely to make a background request disappear. If the target endpoint itself appears more than once, make the action sequence and request occurrence unambiguous; otherwise the run is recorded as inconclusive and the endpoint and step are retained in the reason.
 
 Do not include: loading / HTTP 500 / HTTP 403 / empty-list for each endpoint — those four are always tried automatically.
 You may include them only when combined with something else (e.g. an action, or a business error code inside a 200 body).

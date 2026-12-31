@@ -1,6 +1,7 @@
 import json
 import sys
 import pytest
+from scripts import page_budget
 from scripts.page_budget import supervise
 
 
@@ -14,6 +15,16 @@ def test_deadline_and_normal_exit(tmp_path):
     assert outcome['status']=='deadline' and outcome['elapsedSeconds'] < 1.5
     with pytest.raises(ValueError):
         supervise(cmd + ['pass'], tmp_path, 601)
+
+
+def test_deadline_falls_back_when_group_signal_is_denied(monkeypatch, tmp_path):
+    def deny(_pid, _signal):
+        raise PermissionError("process-group signalling is restricted")
+
+    monkeypatch.setattr(page_budget.os, "killpg", deny)
+    cmd = [sys.executable, "-c", "import time; time.sleep(15)"]
+    assert supervise(cmd, tmp_path, .5) == 124
+    assert json.loads((tmp_path / "budget.json").read_text())["status"] == "deadline"
 
 
 def test_verify_marks_without_touching_source(skill_root,tmp_path):

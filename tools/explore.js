@@ -23,7 +23,7 @@ const path = require('path');
 const { queue, network, observe, settlePage, retryWatch, assetCache, groupBudget, virtualClock, advance, settleVirtual } = require('./render-control');
 const v8 = require('node:v8');
 const { createHash } = require('node:crypto');
-const { replay } = require('./function-runtime');
+const { replay, targetState } = require('./function-runtime');
 const prefix = require('./function-prefix');
 const { observeUX } = require('./ux-observe');
 const commitProbe = require('./commit-evidence');
@@ -267,6 +267,28 @@ async function main() {
   const scheduler = queue(fast ? jobs : Math.max(2, jobs));
   const paths = opt['adaptive-paths'] ? JSON.parse(fs.readFileSync(opt['adaptive-paths'], 'utf8')) : null;
   const external = opt.candidates ? JSON.parse(fs.readFileSync(opt.candidates, 'utf8')) : null;
+  let externalDeduped = 0;
+  if (external) for (const [route, list] of Object.entries(external)) {
+    if (!Array.isArray(list)) continue;
+    const byExecution = new Map();
+    const unique = [];
+    for (const item of list) {
+      const { id, source, why, target, ...execution } = item || {};
+      const key = JSON.stringify(execution);
+      if (byExecution.has(key)) {
+        const prior = byExecution.get(key);
+        prior._mergedIds = [...new Set([...(prior._mergedIds || [prior.id]), id].filter(Boolean))];
+        prior.target = [...new Set([...(String(prior.target || '').split(/\s+/).filter(Boolean)), ...(String(target || '').split(/\s+/).filter(Boolean))])].join(' ') || null;
+        externalDeduped += 1;
+      } else {
+        const copy = { ...item };
+        copy._mergedIds = [id].filter(Boolean);
+        byExecution.set(key, copy);
+        unique.push(copy);
+      }
+    }
+    external[route] = unique;
+  }
   const slugOf = (route) => route.replace(/[^\w]+/g, '_').replace(/^_|_$/g, '') || 'root';
   if (new Set(pages.map(slugOf)).size !== pages.length) throw new Error('Two routes share an output directory');
   const skipped = [];
@@ -281,7 +303,7 @@ async function main() {
   });
   const retries = retryWatch();
   const assets = fast && !opt['no-asset-cache'] ? assetCache(new URL(cfg.base).origin) : null;
-  const metrics = { skipped, reused: [], jobs, adaptive, omittedSnapshots: 0, reusedStepShots: 0, guardedSubmits: 0, matchedRecordings: [] };
+  const metrics = { skipped, reused: [], jobs, adaptive, omittedSnapshots: 0, reusedStepShots: 0, guardedSubmits: 0, matchedRecordings: [], externalDeduped };
   const functionalOnly = fast && opt['no-checklist'] && external &&
     active.every((route) => external[route].every((c) => c.scenario));
   const lean = functionalOnly && !!opt['step-evidence'];
@@ -521,6 +543,8 @@ async function main() {
       let applied = false;
       const atStep = () => !targetRequest || (!captured && targetRequest.step === actionStep);
       const sentAfter = [];
+      const actionRequests = [];
+      const actionFailures = [];
       let startupRequestSeen = false;
       // A normal page may depend on a live request missing from the recording.
       // A stable DOM alone does not guarantee repeatable loading behaviour.
@@ -594,7 +618,12 @@ async function main() {
               };
               return;
             }
-            if (!reply.seed) return r.fulfill({ status: reply.status || 200, json: reply.body ?? {} });
+            if (reply.seed) {
+              const seed = seeds.get(keyOf(req));
+              if (!seed) return r.abort('failed');
+              return r.fulfill({ status: seed.status, contentType: seed.contentType || 'application/json', body: seed.text });
+            }
+            return r.fulfill({ status: reply.status || 200, json: reply.body ?? {} });
           }
           if (!isApi(req)) return r.fallback();
           const k = keyOf(req);
@@ -605,6 +634,12 @@ async function main() {
           const seed = seeds.get(k);
           if (!seed && stubs[k] === undefined) replayComplete = false;
           if (!seed && failedReads.has(req.url()) && req.method() === 'GET') return r.abort('failed');
+          if (acting) {
+            const own = /^(POST|PUT|PATCH|DELETE) /.test(k);
+            const entry = actionRequests.find((x) => x.key === k && x.step === actionStep && x.recorded === !!seed && x.write === own);
+            if (entry) entry.occurrences += 1;
+            else actionRequests.push({ key: k, step: actionStep, recorded: !!seed, write: own, occurrences: 1 });
+          }
           if (acting && opt['action-followups']) {
             if (!captured) followups.remember(sentAfter,k,!!seed,actionStep);
           } else if (acting && !sentAfter.some((x) => x.key === k)) sentAfter.push({ key: k, recorded: !!seed });
@@ -787,7 +822,14 @@ async function main() {
       for (let act of (mutate && mutate.actions) || []) {
         actionStep++;
         if (runtime && pageKey(page.url()) !== expectedPage) {
-          actionErrors.push('functional scenario left its starting page');
+          const left = url;
+          if (scenario?.transition) {
+            const error = Error('functional scenario left its starting page');
+            const failure = await runtime.classifyActionFailure(page, act, error, left);
+            actionErrors.push(`${JSON.stringify(act)}: [${failure.code}] ${failure.detail}`);
+          } else {
+            actionErrors.push('functional scenario left its starting page');
+          }
           break;
         }
         try {
@@ -858,8 +900,14 @@ async function main() {
             if (act.follow && await runtime.guardedTransition(page, act, () =>
                 settle({ adaptive: false, action: true, held }))) continue;
             if (pageKey(page.url()) !== expectedPage) throw Error('functional scenario left its starting page');
-            const target = page.locator(act.click + ' >> visible=true');
-            await target.first().click({ timeout: 1500 });
+            const scope = act.within ? page.locator(String(act.within) + ' >> visible=true') : page;
+            if (act.within && await scope.count() !== 1) throw Error(`click scope matched ${await scope.count()} visible elements`);
+            const target = scope.locator(act.click + ' >> visible=true');
+            const count = await target.count();
+            if (count !== 1 && !(act.repeatedBlock && !act.within && count > 1))
+              throw Error(`click selector matched ${count} visible elements: ${act.click}`);
+            const chosen = count > 1 ? target.first() : target;
+            await chosen.click({ timeout: 1500 });
           }
           else if (act.click) {
             if (runtime && await runtime.retryBlocked(page, act, () => settle({ adaptive: false, action: true, held }))) {
@@ -886,13 +934,28 @@ async function main() {
               const form = await page.evaluate(commitProbe.inspect).catch(() => null);
               if (form?.fields) beforeCommit = { ...form, writes: mocked.length };
             }
+            const clickUnique = async (raw, within) => {
+              const clean = raw.replace(/\s*>>\s*nth=0\s*$/, '');
+              let root = null;
+              if (within) {
+                root = page.locator(`${within} >> visible=true`);
+                const roots = await root.count();
+                if (roots !== 1) throw new Error(`click scope matched ${roots} visible elements: ${within}`);
+              }
+              const loc = root ? root.locator(`${clean} >> visible=true`) : page.locator(`${clean} >> visible=true`);
+              const count = await loc.count();
+              if (count !== 1 && !(act.repeatedBlock && !within && count > 1))
+                throw new Error(`click selector matched ${count} visible elements: ${clean}`);
+              const chosen = count > 1 ? loc.first() : loc;
+              if (await chosen.isDisabled().catch(() => false)) throw new Error(`click target is disabled: ${clean}`);
+              await chosen.click({ timeout: 2500 });
+            };
             const tryClick = async (sel) => {
               // Element 系列组件会在两个汉字的按钮文字中间自动加空格（“编辑”显示成“编 辑”），按文字找不到时换成带空格的再试一次
               const spaced = sel.replace(/(^text=|['"])([\u4e00-\u9fa5])([\u4e00-\u9fa5])(?=['"]|$)/g, '$1$2 $3');
-              try { await page.click(sel, { timeout: 2500 }); } catch (e) {
-                // 选择器的第一个匹配可能是页面上一个看不见的元素（表格组件会多渲染一份隐藏的按钮）：改成点第一个看得见的
-                const first = (x) => page.locator(`${x.replace(/\s*>>\s*nth=0\s*$/, '')} >> visible=true`).first();
-                try { await first(sel).click({ timeout: 2500 }); } catch (e2) { if (spaced === sel) throw e2; await first(spaced).click({ timeout: 2500 }); }
+              try { await clickUnique(sel, act.within); } catch (e) {
+                if (spaced === sel || !/matched 0 visible/.test(String(e))) throw e;
+                await clickUnique(spaced, act.within);
               }
             };
             const hint = paths && runtime && act.or && act.click.startsWith('[data-uxb') && fallbacks.get(act.click);
@@ -901,23 +964,63 @@ async function main() {
               await tryClick(hint);
               metrics.reusedSelectors = (metrics.reusedSelectors || 0) + 1;
             } else {
-              try { await tryClick(act.click); } catch (e) {
-                if (!act.or) throw e;
+              try {
+                await tryClick(act.click);
+              } catch (e) {
+                const missing = /matched 0 visible/.test(String(e));
+                if (!act.or || !missing) throw e;
                 await tryClick(act.or);
                 if (runtime && paths) fallbacks.set(act.click, act.or);
               }
             }
           }
-          else if (act.fill) await page.fill(act.fill[0], String(act.fill[1]), { timeout: 3000 });
-          else if (act.hover) await page.hover(act.hover, { timeout: 3000 });
+          else if (act.fill) {
+            const root = act.within ? page.locator(String(act.within) + ' >> visible=true') : null;
+            if (root && await root.count() !== 1) throw new Error(`fill scope matched ${await root.count()} visible elements: ${act.within}`);
+            const loc = root ? root.locator(act.fill[0] + ' >> visible=true') : page.locator(act.fill[0] + ' >> visible=true');
+            if (await loc.count() !== 1) throw new Error(`fill selector matched ${await loc.count()} visible elements: ${act.fill[0]}`);
+            await loc.fill(String(act.fill[1]), { timeout: 3000 });
+          }
+          else if (act.hover) {
+            const root = act.within ? page.locator(String(act.within) + ' >> visible=true') : null;
+            if (root && await root.count() !== 1) throw new Error(`hover scope matched ${await root.count()} visible elements: ${act.within}`);
+            const loc = root ? root.locator(act.hover + ' >> visible=true') : page.locator(act.hover + ' >> visible=true');
+            if (await loc.count() !== 1) throw new Error(`hover selector matched ${await loc.count()} visible elements: ${act.hover}`);
+            await loc.hover({ timeout: 3000 });
+          }
           // choose a file in a file input (the input may be hidden): {"upload": ["input[type=file]", {"name": "users.xlsx", "text": "..."}]}
-          else if (act.upload) await page.setInputFiles(act.upload[0], { name: (act.upload[1] || {}).name || 'file.txt', mimeType: (act.upload[1] || {}).mimeType || 'application/octet-stream', buffer: Buffer.from(String((act.upload[1] || {}).text || 'x')) }, { timeout: 3000 });
+          else if (act.upload) {
+            const root = act.within ? page.locator(String(act.within)) : null;
+            if (root && await root.count() !== 1) throw new Error(`upload scope matched ${await root.count()} elements: ${act.within}`);
+            const loc = root ? root.locator(act.upload[0]) : page.locator(act.upload[0]);
+            if (await loc.count() !== 1) throw new Error(`upload selector matched ${await loc.count()} elements: ${act.upload[0]}`);
+            await loc.setInputFiles({ name: (act.upload[1] || {}).name || 'file.txt', mimeType: (act.upload[1] || {}).mimeType || 'application/octet-stream', buffer: Buffer.from(String((act.upload[1] || {}).text || 'x')) }, { timeout: 3000 });
+          }
           if (act.wait || (adaptive && act.wait === 0)) await (vt ? advance(page, idle, vt, act.wait, runtime ? 0 : undefined,
             lean && runtime ? 200 : 100) : page.waitForTimeout(act.wait));
           // A functional scenario may deliberately hold a request over several
           // steps. Keep its original action timing instead of waiting for idle.
           else await settle({ adaptive: adaptive && !runtime, action: true, held });
         } catch (e) {
+          let failure = null;
+          if (runtime && scenario?.transition && expectedPage && pageKey(page.url()) !== expectedPage) {
+            const left = url;
+            failure = await runtime.classifyActionFailure(page, act, e, left);
+          } else if (runtime && scenario?.transition && act.click) {
+            const left = expectedPage && pageKey(page.url()) !== expectedPage ? url : null;
+            failure = await runtime.classifyActionFailure(page, act, e, left);
+          } else if (!runtime && (act.click || act.fill || act.hover || act.upload)) {
+            const text = String(e);
+            const kind = /disabled/i.test(text) ? 'stable-disabled'
+              : /loading-mask|aria-busy|spinner/i.test(text) ? 'loading-mask'
+              : /dialog|modal|drawer|overlay/i.test(text) && /intercepts pointer|not visible/i.test(text) ? 'dialog-occluded'
+              : /Timeout/i.test(text) ? 'click-timeout'
+              : /matched 0|scope matched 0|not visible|hidden/i.test(text) ? 'selector-missing'
+              : /matched [2-9]|matched \d{2,}/i.test(text) ? 'ambiguous-selector'
+              : 'action-failed';
+            failure = { kind, code: kind, category: 'action-failure', detail: text.split('\n')[0].slice(0, 160), step: actionStep, action: JSON.stringify(act).slice(0, 160) };
+            actionFailures.push(failure);
+          }
           // "optional": the control may rightly be absent or disabled (a save button while its request runs); the checks decide
           // ... but why it was not done is kept: a control that is absent or disabled is an answer, a selector that
           // matches nothing sensible or a page that no longer answers is not
@@ -936,7 +1039,8 @@ async function main() {
             }
             continue;
           }
-          actionErrors.push(`${JSON.stringify(act)}: ${String(e).split('\n')[0].slice(0, 100)}`); if (runtime) break;
+          const why = failure ? `[${failure.code}] ${failure.detail}` : String(e).split('\n')[0].slice(0, 100);
+          actionErrors.push(`${JSON.stringify(act)}: ${why}`); if (runtime) break;
         }
       }
       // 候选自带的到达断言（可选），沿用第一版的四种写法；这里只认用户看得见的文字和元素
@@ -1056,7 +1160,8 @@ async function main() {
         const requestActivity = activity && { ...activity.read(), endedOnBurst: !!vt?.endedOnBurst, ...(vt?.repeatedErrorBurst ? {burstReason: "repeated-error-toast"} : {}), baselineCount: base?.counts?.get(mutate.key) ?? null };
         const recorded = recording?.fingerprint({ fp, png, errors, finalUrl });
         if (targetRequest && !applied) actionErrors.push('target request absent at action ' + targetRequest.step);
-        return { followup: targetRequest && { ...targetRequest, applied }, recorded, replayComplete, counts, loadingMs, firstControlWaitMs, messageWaitMs, unrecordedMethods, requestActivity: requestActivity || undefined, failureRun, commitEvidence, sentAfter, mocked, skippedActions, fp, png, seen, errors: early ? errors.slice() : errors, finalUrl, actionErrors, expectResult, frozen, checks, trace, selfChanging, sameAsBase, twin, timedOut };
+        const runtimeFailures = trace?.actionFailures || [];
+        return { followup: targetRequest && { ...targetRequest, applied }, recorded, replayComplete, counts, loadingMs, firstControlWaitMs, messageWaitMs, unrecordedMethods, requestActivity: requestActivity || undefined, failureRun, commitEvidence, sentAfter, actionRequests, actionFailures: [...actionFailures, ...runtimeFailures], mocked, skippedActions, fp, png, seen, errors: early ? errors.slice() : errors, finalUrl, actionErrors, expectResult, frozen, checks, trace, selfChanging, sameAsBase, twin, timedOut };
       };
       if (!mutate?.pendingShot) return capture(shot);
       // One held request at two points in page time. Snapshot the first frame
@@ -1280,22 +1385,27 @@ async function main() {
       };
       ext.forEach((c, i) => {
         const id = `${c.source || 'ext'}:${c.id || i}`;
-        const base0 = { id, source: c.source || 'ext', kind: c.kind || 'custom', why: c.why || '', target: c.target || null, expect: c.expect || null };
-        const actions = c.actions || [];
+        const mergedIds = (c._mergedIds || []).length > 1 ? c._mergedIds : undefined;
+        const base0 = { id, source: c.source || 'ext', kind: c.kind || 'custom', why: c.why || '', target: c.target || null, expect: c.expect || null,
+          ...(mergedIds ? { mergedIds } : {}) };
+        const reject = (why) => invalid.push({ id, why, ...(mergedIds ? { mergedIds } : {}) });
+        const actions = (c.actions || []).map((a) =>
+          c.source === 'click' && typeof a.click === 'string' && a.click.startsWith('[data-uxb~=')
+            ? { ...a, repeatedBlock: true } : a);
         if (c.scenario) {
           if (!singleRoute(c.scenario)) {
-            invalid.push({ id, why: 'all steps must stay on a single page' });
+            reject('all steps must stay on a single page');
             return;
           }
           const mutate = scenarioInput(c);
           if (c.scenario.fixture?.inferred) {
             try { mutate.runtime = replay(c.scenario, seeds); }
-            catch (e) { invalid.push({ id, why: String(e.message) }); return; }
+            catch (e) { reject(String(e.message)); return; }
           }
           return candidates.push({ ...base0, mutate });
         }
         let key = findKey(c.endpoint);
-        if (c.endpoint && !key) { invalid.push({ id, why: `endpoint not observed: ${c.endpoint}` }); return; }
+        if (c.endpoint && !key) { reject(`endpoint not observed: ${c.endpoint}`); return; }
         if (c.pending) return candidates.push({ ...base0, mutate: { key, kind: 'pending', actions } });
         if (c.abort) return candidates.push({ ...base0, mutate: { key, kind: 'abort', actions } });
         if (c.status) return candidates.push({ ...base0, mutate: { key, kind: 'status', status: c.status, body: c.statusBody, actions } });
@@ -1310,11 +1420,11 @@ async function main() {
             const body = setPath(s.json, `${ap ? `${ap}.` : ''}0.${c.rowField.field}`, c.rowField.value);
             return candidates.push({ ...base0, mutate: { key: k, kind: 'body', body, actions } });
           }
-          invalid.push({ id, why: `no list with field ${c.rowField.field}` }); return undefined;
+          reject(`no list with field ${c.rowField.field}`); return undefined;
         }
         if (c.set) {
           if (!key && seeds.size === 1) key = [...seeds.keys()][0];
-          if (!key || seeds.get(key).json === undefined) { invalid.push({ id, why: 'set needs an observed JSON endpoint' }); return undefined; }
+          if (!key || seeds.get(key).json === undefined) { reject('set needs an observed JSON endpoint'); return undefined; }
           let body = seeds.get(key).json;
           let container = false;
           const added = [];
@@ -1327,7 +1437,7 @@ async function main() {
               const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
               const valueAt = (x) => x.split('.').filter(Boolean).reduce((cur, k) => (cur === null || typeof cur !== 'object' ? undefined : cur[k]), body);
               usable = tries.find((x) => isObj(valueAt(parentOf(x))));
-              if (usable === undefined) { invalid.push({ id, why: `field not in response: ${st.path}` }); return undefined; }
+              if (usable === undefined) { reject(`field not in response: ${st.path}`); return undefined; }
               added.push(usable);
             }
             if (st.value === null) {
@@ -1342,7 +1452,7 @@ async function main() {
           return candidates.push({ ...base0, container, valuePath: c.usable || (c.set.length === 1 ? added[0] : null), ...(added.length ? { addedFields: added } : {}), ...(field ? { field } : {}), mutate: { key, kind: 'body', body, actions } });
         }
         if (actions.length || (c.respond || []).length) return candidates.push({ ...base0, mutate: { key: null, kind: 'none', actions } });
-        invalid.push({ id, why: 'nothing to do' }); return undefined;
+        reject('nothing to do'); return undefined;
       });
       for (const cand of candidates) { const src = ext.find((c, i) => `${c.source || 'ext'}:${c.id || i}` === cand.id); if (src && Array.isArray(src.respond) && src.respond.length) cand.mutate.respond = src.respond; }
     }
@@ -1712,7 +1822,11 @@ async function main() {
         own = newProblems(base.checks, base.checks, base.errors, run.errors, failsARequest(cand)).filter((p) => !known.has(`${p.check}|${p.detail}`));
       }
       else { states.push({ id: shot, checks: run.checks, problems: run.hung ? [{ check: 'unresponsive', level: 'high', detail: run.stalled ? '页面连续两次未能在 5 秒内响应脚本探测，已提前停止本次观察。' : `the page stopped responding (no answer within ${HANG_MS / 1000} s): probably an endless loop or endless redirect` }] : newProblems(base.checks, run.checks, base.errors, run.errors, failsARequest(cand)), frozen: run.frozen, fp: run.fp, png: run.png, vsBaseline, from: [cand.id], actionErrors: run.actionErrors, diff: diffSize(base.fp.lines, run.fp.lines), finalUrl: run.finalUrl, errors: run.errors }); outcome = `new:${shot}`; }
-      results.push({ id: cand.id, ...(run.firstControlWaitMs ? { firstControlWaitMs:run.firstControlWaitMs } : {}), ...(run.messageWaitMs ? { messageWaitMs:run.messageWaitMs } : {}), ...(run.loadingMs >= 1500 ? { loadingAfterResponseMs: run.loadingMs } : {}), ...(run.followup ? { followup:run.followup } : {}), controlId: run.commitEvidence || run.followup ? cand.controlId : undefined, requestActivity: run.requestActivity, commitEvidence: run.commitEvidence, trace: run.trace, source: cand.source, kind: cand.kind, addedFields: cand.addedFields, key: cand.mutate.key || null, mutation: cand.mutate.kind === 'status' ? `http${cand.mutate.status}` : cand.mutate.afterLimit ? 'timeout' : cand.mutate.kind, ...(cand.mutate.afterLimit ? { timedOutAfter: run.timedOut || null } : {}), hasActions: !!(cand.mutate.actions && cand.mutate.actions.length), ...(run.mocked && run.mocked.length ? { mockedWrites: run.mocked } : {}), ...(run.skippedActions && run.skippedActions.length ? { skippedActions: run.skippedActions } : {}), ...(cand.fields ? { fields: cand.fields } : {}), ...(own.length ? { problems: own } : {}), branch: cand.branch || null, linked: cand.linked || [], outcome, actionErrors: run.actionErrors, target: cand.target || null, targetReached: cand.target ? String(cand.target).split(/\s+/).some((t) => unitsOf(run.fp).includes(t)) : null, expect: run.expectResult, units: unitsOf(run.fp).filter((u) => !baseUnits.has(u)), lost: [...baseUnits].filter((u) => !(run.fp.units || []).includes(u) && !messageUnits.some((m) => m.id === u)) });
+      const targetIds = cand.target ? String(cand.target).split(/\s+/) : [];
+      const visibleNow = new Set(unitsOf(run.fp));
+      const targetVisible = targetIds.filter((t) => visibleNow.has(t));
+      const targetReached = targetIds.length ? targetVisible.some((t) => !baseUnits.has(t)) : null;
+      results.push({ id: cand.id, ...(cand.mergedIds ? { mergedIds: cand.mergedIds } : {}), ...(run.firstControlWaitMs ? { firstControlWaitMs:run.firstControlWaitMs } : {}), ...(run.messageWaitMs ? { messageWaitMs:run.messageWaitMs } : {}), ...(run.loadingMs >= 1500 ? { loadingAfterResponseMs: run.loadingMs } : {}), ...(run.followup ? { followup:run.followup } : {}), controlId: run.commitEvidence || run.followup ? cand.controlId : undefined, requestActivity: run.requestActivity, commitEvidence: run.commitEvidence, trace: run.trace, actionRequests: run.actionRequests, actionFailures: run.actionFailures, source: cand.source, kind: cand.kind, addedFields: cand.addedFields, key: cand.mutate.key || null, mutation: cand.mutate.kind === 'status' ? `http${cand.mutate.status}` : cand.mutate.afterLimit ? 'timeout' : cand.mutate.kind, ...(cand.mutate.afterLimit ? { timedOutAfter: run.timedOut || null } : {}), hasActions: !!(cand.mutate.actions && cand.mutate.actions.length), ...(run.mocked && run.mocked.length ? { mockedWrites: run.mocked } : {}), ...(run.skippedActions && run.skippedActions.length ? { skippedActions: run.skippedActions } : {}), ...(cand.fields ? { fields: cand.fields } : {}), ...(own.length ? { problems: own } : {}), branch: cand.branch || null, linked: cand.linked || [], outcome, actionErrors: run.actionErrors, target: cand.target || null, targetReached, targetVisible, targetAlreadyVisible: targetIds.some((t) => baseUnits.has(t)), expect: run.expectResult, units: unitsOf(run.fp).filter((u) => !baseUnits.has(u)), lost: [...baseUnits].filter((u) => !(run.fp.units || []).includes(u) && !messageUnits.some((m) => m.id === u)) });
     }
     profile?.merge(route, mergeStart);
     for (const c of screenedOut) results.push({ id: c.id, source: c.source, kind: c.kind, key: c.mutate.key, mutation: 'body', hasActions: false, branch: null, linked: [], outcome: 'screened', shown: seenOnPage.get(c.id), coveredBy: cleared.get(c.id), reason: seenOnPage.get(c.id) ? 'the changed value is on the page and the page shows no problem with it' : 'changed where it belongs, the page is the same as the normal page and shows no problem', actionErrors: [], target: null, targetReached: null, expect: null, units: [], lost: [] });
