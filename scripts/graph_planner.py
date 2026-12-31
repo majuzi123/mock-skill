@@ -71,6 +71,7 @@ def validate(graph, covered, answers, limit):
                                    or not isinstance(bg, str) or not bg.startswith("GET /") or bg in trigger["requests"]):
                 raise ValueError("invalid background read")
             states = {"root"}
+            target_counts = []
             for j, eid in enumerate(path, 1):
                 edge = edges.get(eid)
                 if edge is None and any((s, eid) in cancels for s in states):
@@ -78,8 +79,16 @@ def validate(graph, covered, answers, limit):
                     continue
                 if not edge or edge["start"] not in states:
                     raise ValueError("unknown or disconnected action")
-                if any(not ok and (j != step or k != key) for k, ok in edge["requests"].items()):
-                    raise ValueError("unrecorded additional request")
+                count = sum(max(1, int(row.get("occurrences", 1)))
+                            for row in edge.get("requestLog", []) if row.get("key") == key)
+                if not count and key in edge.get("requests", {}):
+                    count = 1
+                if count:
+                    target_counts.append(dict(step=j, expected=count))
+                # Additional requests emitted by the same real click stay in
+                # the background. Recorded ones replay from their seed and
+                # unrecorded ones are held pending; neither is answered with a
+                # fabricated success response.
                 states = {edge["to"]}
                 if j == step:
                     states.add(edge["start"])
@@ -94,7 +103,11 @@ def validate(graph, covered, answers, limit):
             if len(accepted) >= limit:
                 raise ValueError("limit")
             seen.add(token)
+            occurrences = sum(max(1, int(row.get("occurrences", 1)))
+                              for row in trigger.get("requestLog", []) if row.get("key") == key)
             accepted.append(dict(item, relation="model", recorded=recorded, formSubmit=submit, origin="llm",
+                                 targetOccurrences=occurrences or 1,
+                                 targetCounts=target_counts,
                                  cancellations=[j for j, eid in enumerate(path) if eid not in edges]))
         except ValueError as exc:
             rejected.append(dict(index=i, reason=str(exc)))

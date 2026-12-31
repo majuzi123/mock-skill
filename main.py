@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +56,7 @@ STEP_OPTIONS = {
                          "commit_evidence", "light_explore", "request_activity", "stop_repeated_errors",
                          "share_timeouts", "reuse_assets", "bounded_screening", "retry_confirm_row",
                          "action_followups", "overlap_screening"),
+    "render-proposals": ("propose_supplement_budget",),
     "depth": ("depth_mode", "probe_guard_release", "depth_step_evidence", "no_prefix_reuse", "ground_missing",
               "ground_batch_size", "replay", "depth_limit", "depth_seconds"),
 }
@@ -138,6 +140,9 @@ class Pipeline:
         (self.out / "logs").mkdir(exist_ok=True)
         self.state_path = self.out / "state.json"
         self.state = read_json(self.state_path) if self.state_path.exists() else {"done": {}}
+        self.state.setdefault("run", {}).setdefault("startedAt", time.time())
+        self.state.setdefault("usage", {}).setdefault("modelCalls", 0)
+        self._usage_lock = threading.Lock()
         self.temp_dir = configure_temp()
         self.env = dict(os.environ)
         modules = args.node_modules or self.cfg.get("nodeModules")
@@ -169,6 +174,9 @@ class Pipeline:
         self.prompt4 = o / "4-propose" / "prompt.md"
         self.cand_llm = o / "4-propose" / "candidates.json"
         self.skipped = o / "4-propose" / "skipped.json"
+        self.prompt_supp = o / "4-propose" / "supplement-prompt.md"
+        self.cand_supp = o / "4-propose" / "supplement-candidates.json"
+        self.skipped_supp = o / "4-propose" / "supplement-skipped.json"
         self.checks = o / "6-checks"
         self.review = o / "7-review"
         for d in (self.inv.parent, self.graph.parent, self.cand_fields.parent, self.runs, self.targets.parent, self.checks):
@@ -264,6 +272,10 @@ class Pipeline:
                    and p.is_dir() and (include_partial or (p / "report.json").exists())]
         return [p.name for p in sorted(folders, key=lambda p: int(p.name[6:] or 1))]
 
+    def proposal_names(self) -> list[str]:
+        return [name for name in ("llm", "llm-supplement")
+                if (self.runs / name / "report.json").exists()]
+
     def reports(self, names) -> list[Path]:
         return [self.runs / n / "report.json" for n in names if (self.runs / n / "report.json").exists()]
 
@@ -289,8 +301,22 @@ class Pipeline:
     def run_llm(self, step: str, prompt: Path, tag: str = "") -> int:
         say(f"    running: {self.args.llm_cmd}{' [' + tag + ']' if tag else ''}")
         log = self.out / "logs" / f"{step}{'.' + tag if tag else ''}.llm.log"
+        self.record_model_call()
         with prompt.open(encoding="utf-8") as stdin, log.open("a", encoding="utf-8") as fh:
             return subprocess.run(self.args.llm_cmd, shell=True, stdin=stdin, stdout=fh, stderr=subprocess.STDOUT, cwd=str(self.out), env=self.env).returncode
+
+    def record_model_call(self) -> None:
+        """Account for every launched model command, including graph planning."""
+        lock = getattr(self, "_usage_lock", None)
+        if lock:
+            lock.acquire()
+        try:
+            usage = self.state.setdefault("usage", {})
+            usage["modelCalls"] = int(usage.get("modelCalls") or 0) + 1
+            write_json(self.state_path, self.state)
+        finally:
+            if lock:
+                lock.release()
 
     # ---- preflight -----------------------------------------------------------------------------
 
@@ -470,22 +496,92 @@ class Pipeline:
         return f"{n} blocks still hidden -> {sum(len(v) for v in c.values())} proposals"
 
     def step_render_proposals(self) -> str:
-        c = read_json(self.cand_llm)
-        if not any(c.values()):
+        from scripts import proposal_audit
+        primary = read_json(self.cand_llm) if self.cand_llm.exists() else {}
+        report_path = self.runs / "llm" / "report.json"
+        if any(primary.values()):
+            if self.args.force or not report_path.exists():
+                self.explore("render-proposals", "llm", self.cand_llm)
+        elif not self.cand_supp.exists():
             return "no proposals to render"
-        self.explore("render-proposals", "llm", self.cand_llm)
-        cands = [x for p in read_json(self.runs / "llm" / "report.json") for x in p["candidates"]]
+
+        report_paths = [report_path] if report_path.exists() else []
+        ledger = proposal_audit.audit_many(self.targets, [self.cand_llm], [self.skipped], report_paths)
+        budget = int(getattr(self.args, "propose_supplement_budget", 0) or 0)
+        remaining: dict[str, list[str]] = {}
+        low_pages = set()
+        targets_doc = read_json(self.targets) if self.targets.exists() else {}
+        for route, rows in targets_doc.items():
+            targets = [row["target"] for row in rows.get("targets", []) if row.get("target")]
+            hits = {row["target"] for row in ledger["targets"] if row.get("route") == route and row.get("targetReached")}
+            missed = [target for target in targets if target not in hits]
+            if targets and (len(hits) / len(targets) < 0.7 or not primary.get(route)):
+                low_pages.add(route)
+                remaining[route] = missed
+
+        allowed_targets: dict[str, set[str]] = {}
+        if budget and low_pages:
+            cursor = {route: 0 for route in remaining}
+            while sum(len(values) for values in allowed_targets.values()) < budget:
+                progressed = False
+                for route in sorted(remaining):
+                    index = cursor[route]
+                    if index >= len(remaining[route]):
+                        continue
+                    allowed_targets.setdefault(route, set()).add(remaining[route][index])
+                    cursor[route] += 1
+                    progressed = True
+                    if sum(len(values) for values in allowed_targets.values()) >= budget:
+                        break
+                if not progressed:
+                    break
+
+        supplement_meta = None
+        if allowed_targets and not getattr(self.args, "skip_llm", False):
+            if not self.cand_supp.exists():
+                self.prompt_supp.write_text(self.supplement_prompt(allowed_targets, ledger["targets"]), encoding="utf-8")
+
+                def supplement_done() -> bool:
+                    try:
+                        return isinstance(read_json(self.cand_supp), dict)
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                self.llm("propose-supplement", self.prompt_supp, supplement_done, str(self.cand_supp))
+            extra = read_json(self.cand_supp) if self.cand_supp.exists() else {}
+            filtered, supplement_meta = proposal_audit.prepare_supplement(
+                primary, extra, allowed_targets, max_candidates=max(budget * 2, budget))
+            supplement_meta.update(pages=sorted(low_pages), budget=budget,
+                                   targets={route: sorted(targets) for route, targets in allowed_targets.items()})
+            write_json(self.out / "4-propose" / "supplement-filtered.json", filtered)
+            write_json(self.out / "4-propose" / "supplement-decision.json", supplement_meta)
+            supp_report = self.runs / "llm-supplement" / "report.json"
+            if any(filtered.values()):
+                if self.args.force or not supp_report.exists():
+                    filtered_path = self.out / "4-propose" / "supplement-filtered.json"
+                    self.explore("render-proposals", "llm-supplement", filtered_path)
+                report_paths = [path for path in (report_path, supp_report) if path.exists()]
+
+        ledger = proposal_audit.audit_many(
+            self.targets, [self.cand_llm, self.out / "4-propose" / "supplement-filtered.json"],
+            [self.skipped, self.skipped_supp], report_paths)
+        write_json(self.out / "4-propose" / "proposal-ledger.json", ledger)
+        cands = [x for path in report_paths for p in read_json(path) for x in p["candidates"]]
         reached = sum(1 for x in cands if x.get("targetReached"))
-        return f"{len(cands)} proposals run, {reached} reached their target; " + self.count_states(["llm"])
+        m = ledger["metrics"]
+        return (f"{len(cands)} proposals run, {reached} reached their target; "
+                f"executed {m['propose_executed']}/{m['propose_candidates']}, "
+                f"new states {m['propose_new_states']}, content hits {m['propose_content_hits']}; "
+                + self.count_states(self.proposal_names()))
 
     def step_checks(self) -> str:
         self.checks.mkdir(parents=True, exist_ok=True)
-        for name in ("endpoints", "fields", *self.click_names(), "llm"):
+        for name in ("endpoints", "fields", *self.click_names(), *self.proposal_names()):
             if (self.runs / name).is_dir():
                 self.node("checks", "relations.js", "--run", self.runs / name, "--out", self.runs / name / "relations.json")
         self.node("checks", "relations.js", "--run", self.runs, "--out", self.checks / "relations.json")
         problems = []
-        for name in ("endpoints", "fields", *self.click_names(), "llm"):
+        for name in ("endpoints", "fields", *self.click_names(), *self.proposal_names()):
             for rep in sorted((self.runs / name).glob("*/report.json")) if (self.runs / name).is_dir() else []:
                 page = read_json(rep)
                 for s in page["states"]:
@@ -529,6 +625,10 @@ class Pipeline:
             self.depth_folder = folder.name
             stats = read_json(folder / "results.json")
             evidence = stats["evidence"]
+            # Broad packets are cache-friendly, but a completed depth run is
+            # new review evidence. Force the next review step to rebuild its
+            # manifest and include the new depth packets.
+            self.state.get("done", {}).pop("review", None)
             return (f"{evidence['selected']}/{stats['planned']} 组入选，{evidence['completed']} 组完成操作，"
                     f"{evidence['reviewable']} 组可复核，归并为 {len(stats['reviewGroups'])} 组待复核线索"
                     if evidence["selected"] else "未找到有请求证据的单页对照，未执行多步验证")
@@ -549,9 +649,11 @@ class Pipeline:
 
     def review_inputs(self):
         from scripts.review_reuse import digest
-        names = [n for n in ("endpoints", "fields", *self.click_names(), "llm") if (self.runs / n / "report.json").exists()]
+        names = [n for n in ("endpoints", "fields", *self.click_names(), *self.proposal_names()) if (self.runs / n / "report.json").exists()]
         chosen = self.choose_states(names, int(self.args.review_limit))
-        cands = [c for c in (self.cand_fields, *sorted(self.cand_clicks.parent.glob("clicks*.json")), self.cand_llm) if c.exists()]
+        cands = [c for c in (self.cand_fields, *sorted(self.cand_clicks.parent.glob("clicks*.json")), self.cand_llm,
+                             self.out / "4-propose" / "supplement-filtered.json", self.cand_supp) if c.exists()]
+        depth = self.depth_review_folder()
         context = digest([getattr(self.args, "review_cache_key", None), self.args.llm_cmd, self.review_prompt(),
                           self.args.review_jobs, self.args.review_batch_size],
                          [SKILL/"references/ux-rules.md", SKILL/"scripts/review_queue.py",
@@ -566,7 +668,20 @@ class Pipeline:
                 inputs.extend(sorted((self.runs/name).glob("*/baseline."+ext)))
         for key in chosen:
             inputs.extend(self.runs/(key+"."+ext) for ext in extensions)
+        if depth:
+            inputs.extend(p for p in (depth / "results.json", depth / "graph.json", depth / "render/report.json",
+                                      depth / "llm/render/report.json") if p.is_file())
+            inputs.extend(sorted((depth / "render").glob("*/*.png")))
+            inputs.extend(sorted((depth / "llm/render").glob("*/*.png")))
         return names, chosen, cands, context, digest([context,chosen], inputs)
+
+    def depth_review_folder(self) -> Path | None:
+        depth = (getattr(self, "state", {}) or {}).get("done", {}).get("depth", {})
+        name = depth.get("folder")
+        if depth.get("options", {}).get("depth_mode") != "transitions" or not name:
+            return None
+        folder = self.out / name
+        return folder if (folder / "results.json").is_file() and (folder / "graph.json").is_file() else None
 
     def step_review(self) -> str:
         if self.args.skip_llm:
@@ -586,8 +701,10 @@ class Pipeline:
         if not packets.is_dir():
             self.review.mkdir(parents=True, exist_ok=True)
             select.write_text("\n".join(chosen) + "\n", encoding="utf-8")
+            depth = self.depth_review_folder()
             self.node("review", "states-to-review.js", "--runs", ",".join(str(self.runs / n) for n in names), "--out", self.review,
                       *(["--candidates", ",".join(map(str,cands))] if cands else []), "--inventory", self.inv, "--select", select,
+                      *(["--depth", str(depth)] if depth else []),
                       *(["--images-only"] if getattr(self.args,"review_images_only",False) else []))
             write_json(manifest, source)
             if getattr(self.args, "review_cache_key", None):
@@ -634,13 +751,15 @@ class Pipeline:
             hints = [] if getattr(self.args, "review_images_only", False) else list(review_hints(packets.parent, entries))
             write_json(packets.parent / "comparison-findings.json", {"groups": groups, "reviewHints": hints})
             say(f"    {n} findings in {len(groups)} comparison groups")
-        return f"{len(list(packets.glob('TR-*.json')))} packets reviewed, {n} findings"
+        return f"{len(list(packets.glob('*.json')))} packets reviewed, {n} findings"
 
     def step_summary(self) -> str:
         sdir = self.out / "summary"
         sdir.mkdir(exist_ok=True)
+        proposal_names = self.proposal_names()
         stages = [("normal page + endpoint checklist", ["endpoints"]), ("+ field checklist", ["endpoints", "fields"]),
-                  ("+ click paths (block graph)", ["endpoints", "fields", *self.click_names()]), ("+ LLM proposals", ["endpoints", "fields", *self.click_names(), "llm"])]
+                  ("+ click paths (block graph)", ["endpoints", "fields", *self.click_names()]),
+                  ("+ LLM proposals", ["endpoints", "fields", *self.click_names(), *proposal_names])]
         rows = []
         last = None
         for i, (label, names) in enumerate(stages):
@@ -648,7 +767,7 @@ class Pipeline:
                 continue
             last = self.coverage(names, sdir / f"coverage.{i}.json")
             rows.append({"stage": label, "shown": sum(len(p["seen"]) for p in last.values()), "total": sum(p["total"] for p in last.values())})
-        states = {n: self.state_count(n) for n in ("endpoints", "fields", *self.click_names(), "llm") if (self.runs / n).is_dir()}
+        states = {n: self.state_count(n) for n in ("endpoints", "fields", *self.click_names(), *proposal_names) if (self.runs / n).is_dir()}
         problems = read_json(self.checks / "page-problems.json") if (self.checks / "page-problems.json").exists() else []
         rel = read_json(self.checks / "relations.json") if (self.checks / "relations.json").exists() else {"pages": [], "count": {}}
         findings = self.review / "preview" / "run" / "ai-findings.json"
@@ -710,6 +829,15 @@ class Pipeline:
             summary["walkthrough"] = dict(selected=len(selected), missingScreenshots=missing,
                                           packets=len(statuses), pending=statuses.count("pending"),
                                           needsRuntimeCheck=statuses.count("needs-runtime-check"))
+        from scripts.quality_metrics import collect as collect_quality
+        depth_folder = self.depth_review_folder()
+        quality = collect_quality(self.out, self.state, self.review,
+                                  self.out / "4-propose" / "proposal-ledger.json", depth_folder)
+        summary["metrics"] = quality
+        write_json(sdir / "quality-metrics.json", quality)
+        if (self.review / "preview" / "run").is_dir():
+            write_json(self.review / "preview" / "run" / "review-root-causes.json",
+                       {"schemaVersion": 1, "groups": quality["review_root_causes"]})
         write_json(self.out / "summary.json", summary)
         lines = [f"# Summary: {summary['project']}", "", f"Pages: {', '.join(self.pages)}", "", "## Content blocks shown", "", "| After | Shown | Of |", "|---|---|---|"]
         lines += [f"| {r['stage']} | {r['shown']} | {r['total']} |" for r in rows]
@@ -733,6 +861,18 @@ class Pipeline:
                          f"{w['pending']} 个未走查，{w['needsRuntimeCheck']} 个需运行时复核。")
             if w["missingScreenshots"]:
                 lines.append("- 缺少截图，未作视觉判定的状态包括 " + "、".join(w["missingScreenshots"]))
+        q = summary["metrics"]
+        lines += ["", "## 质量、时间与稳定性", "",
+                  f"- 提案：{q['propose_candidates']} 个候选，执行 {q['propose_executed']}，动作错误 {q['propose_action_errors']}，"
+                  f"新增状态 {q['propose_new_states']}（产出率 {q['propose_state_yield']:.1%}），真实内容块命中 {q['propose_content_hits']}。",
+                  f"- 深度：计划 {q['depth_planned']}，入选 {q['depth_selected']}，回放 {q['depth_replays']}，完成 {q['depth_completed']}，"
+                  f"可复核 {q['depth_reviewable']}，模型已审 {q['depth_reviewed_by_llm']}，证据不足分布 "
+                  f"{json.dumps(q['depth_inconclusive_by_reason'], ensure_ascii=False, sort_keys=True)}。",
+                  f"- 审查：原始 finding {q['review_findings_raw']}，issueKey {q['review_issue_keys']}，"
+                  f"根因组 {q['review_root_cause_count']}，批次数 {q['review_batch_count']}，含对照批次 {q['review_batches_with_compare']}。",
+                  f"- 时间：整轮跨度 {q['wall_seconds']}s，自动累计 {q['auto_seconds']}s，模型审查 {q['review_seconds']}s，"
+                  f"模型调用 {q['model_calls']}，审查批次 {q['model_review_batches']}。",
+                  f"- 稳定性：待审 {q['pending']}，缺截图 {q['missing_screenshots']}，需运行时复核 {q['needs_runtime_check']}。"]
         if summary.get("depth", {}).get("mode") == "transitions":
             d = summary["depth"]
             ev, counts = d["evidence"], d["counts"]
@@ -841,6 +981,36 @@ class Pipeline:
 
     # ---- prompts -------------------------------------------------------------------------------
 
+    def supplement_prompt(self, allowed_targets: dict[str, set[str]], ledger_rows: list[dict]) -> str:
+        seed_lines = []
+        for rep in sorted((self.runs / "endpoints").glob("*/report.json")):
+            seed_lines.append(f"- {read_json(rep)['route']}: {rep.parent / 'seeds.json'}")
+        selected = [
+            {"route": route, "target": target}
+            for route, targets in sorted(allowed_targets.items()) for target in sorted(targets)
+        ]
+        previous = [row for row in ledger_rows if row.get("target") in allowed_targets.get(row.get("route"), set())]
+        return f"""Task: targeted second proposal round for pages whose first model proposals had a low content-hit rate. This round has a hard budget of {len(selected)} targets and one extra model call. Propose only alternative ways to show these remaining targets. Do not repeat an execution already present in the first candidates file.
+
+Pages (route -> source file): {self.pages_json}
+Target definitions and source context (read only the selected targets): {self.targets}
+Recorded normal API responses: {chr(10).join(seed_lines)}
+First-round candidates (do not duplicate their endpoint changes or action sequences): {self.cand_llm}
+First-round target outcomes and failure reasons: {self.out / '4-propose' / 'proposal-ledger.json'}
+Candidate format and safety constraints: {SKILL / 'references' / 'candidate-format.md'}
+Selected targets: {json.dumps(selected, ensure_ascii=False)}
+Previous outcomes: {json.dumps(previous, ensure_ascii=False)}
+
+Rules:
+- Process every selected target. Give it at most one genuinely different candidate, or an explicit entry in the skipped file explaining why no untried safe action can show it.
+- Never submit two candidates with the same endpoint change and action sequence, even if their target labels differ. Same-name controls require a unique visible container with \"within\"; \"or\" is allowed only when the primary selector has no visible match and its fallback is also unique.
+- Keep each candidate to the shortest executable step sequence. Validate each step against the current state; do not combine independent assumptions.
+- Do not invent successful responses. Use recorded responses where available; an interaction-only write may use \"respond\" with a copied project envelope as described in the format file.
+- Write candidate JSON (route -> list, every route may be empty) to: {self.cand_supp}
+- Write skips JSON (route -> list of {{\"target\": \"uN\", \"reason\": \"one line\"}}) to: {self.skipped_supp}
+- Final reply: target count, candidate count, skipped count. Nothing else.
+"""
+
     def propose_prompt(self) -> str:
         lines = []
         for rep in sorted((self.runs / "endpoints").glob("*/report.json")):
@@ -860,10 +1030,13 @@ Output format (read it, follow it exactly): {SKILL / 'references' / 'candidate-f
 Additionally every candidate MUST have a field "target": "<unit id>" naming the unit it is meant to show (if one candidate is expected to show several targets, use "target": "u1 u2"). Set "source": "llm".
 
 Rules:
+- Work target by target in explicit batches of at most 12 targets. Sort targets so that candidates likely to reveal several content blocks or an unseen enclosing container come first, followed by per-row targets, then the rest. Every batch must be completed; never silently drop a target because the list is long.
+- Give every target one final disposition: at least one candidate, or an explicit entry in the skipped file with a concrete precondition/dead-code/route reason. A target that appears in neither file is a failed proposal run.
+- Keep candidates small and testable. Do not combine several independent hypotheses into one long action sequence; split them and stop a sequence at the first action that cannot be proved visible in the current state. Give same-text row actions a visible container with \"within\" (for example row 1 or the current dialog) so another row/button cannot be clicked accidentally.
 - Work target by target, using only that target's packet plus the recorded responses. You MUST NOT open, list or search any file of the project repository, and must not read any file other than those named in this prompt.
 - At most 2 candidates per target (a second one only when you are unsure which of two mechanisms applies). If a target cannot be shown by any response change or interaction (dead code, needs another route, needs a role the session does not have), do not invent a candidate; record it in the skipped file with a one-line reason.
 - A request that is not in the recorded responses (sent only after a click: save, delete, open a detail) is no reason to skip: answer it yourself with "respond" (see the output format), copying the response envelope from a recorded response. A network failure is "abort", a file input is filled with the "upload" action.
-- Selectors for clicks must be robust: prefer text-based selectors scoped to a visible container (e.g. ".el-table__body tr:nth-child(1) button:has-text('Edit')"), because pages may contain invisible duplicates.
+- Selectors must identify one visible control in the current state. Prefer a container-scoped selector (e.g. ".el-table__body tr:nth-child(1) button:has-text('Edit')") or an action with \"within\": \"<unique visible container>\". An optional \"or\" text fallback is allowed only when the primary selector has no visible match and the fallback uniquely matches one visible control; never use it to choose between same-name buttons.
 - Do not run the app, a browser, npm, node, or any build/test command. Do not modify any file except your two output files.
 - Write the candidates as valid JSON (object: route -> list of candidates; every route listed above must be a key, with an empty list when you have no candidate) to: {self.cand_llm}
 - Write the targets you skipped as valid JSON (object: route -> list of {{"target": "<unit id>", "reason": "<one line>"}}) to: {self.skipped}
@@ -919,7 +1092,7 @@ Rules:
         evidence_instruction = ("Use only packet evidence, rules and these screenshots. Do not read HTML or other files."
                                 if getattr(self.args,"review_images_only",False) else
                                 "Read frozenPages for text or structure when needed.")
-        return f"""Task: UX rule walkthrough of rendered page states. Each "packet" names two screenshots of the same page: the normal page and one constructed state. Judge the state against the UX rules and submit one result per packet. You only read files and submit results; you do not run the app or a browser.
+        return f"""Task: UX rule walkthrough of rendered page states. A packet contains either two breadth screenshots (normal page and one constructed state) or a stepwise depth comparison (control arm and probe arm). Judge each packet against the UX rules and submit one result per packet. You only read files and submit results; you do not run the app or a browser.
 
 Review root: {r}
 Rules (read first, all of it): {SKILL / 'references' / 'ux-rules.md'}
@@ -928,7 +1101,7 @@ Rule list as data: {r / 'preview' / 'run' / 'ux-rules.json'}
 Repeat until the queue is empty.
 1. {fetch} Stop when the queue returns no output.
 2. {inspect} Image paths are relative to {r / 'preview'}. Inspect the pixels. {evidence_instruction}
-3. Follow each packet's instructions and evaluate its reaction to the actions and responses recorded in cause.
+3. Follow each packet's instructions. Breadth packets record one reaction in cause; depth packets record both arms in depthEvidence with per-step screenshots, request timelines, action errors, guard reasons and visible differences. Every depth finding MUST include depthTrace with the packet's exact controlId, probeId, endpoint and operationPath, plus the inspected screenshot paths. Trace evidence to those step screenshots and issueKey. Never turn an inconclusive or unmatched request into a finding.
 4. Write {output} in {draft}. Include these fields in each result
    "transitionId", "verdict" (pass | finding | insufficient-evidence | needs-runtime-check),
    "imagesInspected" (exactly the packet's imagesToInspect),
@@ -1139,6 +1312,8 @@ def main() -> int:
     run.add_argument("--max-fields", type=int, default=0, help="每接口基础字段变体上限，默认 0 不限")
     run.add_argument("--max-clicks", type=int, default=0, help="每页每层点击路径上限，默认 0 不限")
     run.add_argument("--max-probe-clicks", type=int, default=0, help="每页字段探测的点击入口上限，默认 0 不限")
+    run.add_argument("--propose-supplement-budget", type=int, default=8,
+                     help="首轮内容块命中率低时，第二轮定向补提最多覆盖多少个未命中目标（默认 8，0 关闭）")
     run.add_argument("--click-depth", type=int, default=4, help="点击图最大层数（默认 4）")
     run.add_argument("--verify-links", action="store_true", help="also check on the page the links that the static analysis is certain of (slower; default: trust them)")
     run.add_argument("--reload-wait", help="seconds to wait after marking the source, for the dev server to reload (default 8)")
@@ -1209,8 +1384,9 @@ def main() -> int:
             ap.error("--compare-review requires --review-batch-size >= 2 and cannot be used with --legacy")
         if min(args.jobs, args.review_batch_size, args.review_jobs, args.click_depth) < 1:
             ap.error("--jobs, --review-jobs, --review-batch-size and --click-depth must be positive")
-        if min(args.max_fields, args.max_clicks, args.max_probe_clicks, args.review_limit) < 0:
-            ap.error("--max-fields、--max-clicks、--max-probe-clicks 和 --review-limit 必须为非负整数")
+        if min(args.max_fields, args.max_clicks, args.max_probe_clicks, args.review_limit,
+               args.propose_supplement_budget) < 0:
+            ap.error("--max-fields、--max-clicks、--max-probe-clicks、--review-limit 和 --propose-supplement-budget 必须为非负整数")
         if args.depth_all is None:
             args.depth_all = not args.legacy and args.depth_limit == 0
         if args.replay < 0 or args.ground_batch_size < 1:

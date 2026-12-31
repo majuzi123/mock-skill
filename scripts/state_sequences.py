@@ -108,6 +108,9 @@ def graph_from_run(folder):
                 continue
             path = tuple(a["click"] for a in actions)
             requests = {k: recorded for (step, k), recorded in observed[source].items() if step == len(path)}
+            request_log = [x for x in (row.get("actionRequests") or []) if x.get("step") == len(path)]
+            if not request_log:
+                request_log = [x for x in (row.get("sentAfter") or []) if x.get("step") == len(path)]
             commit = row.get("commitEvidence") or {}
             submits = (commit.get("mockedWrites", []) if commit.get("fields") and
                        (commit.get("closed") or commit.get("success")) else [])
@@ -119,8 +122,15 @@ def graph_from_run(folder):
                 edge_origin = {"controlOnly": submits[0]}
             else:
                 edge_origin = {}
-            paths.setdefault(path, dict(to=dest, action=actions[-1], source=source, units=row.get("units", []),
-                                        batch=file.stem, requests=requests, submits=submits, **edge_origin))
+            action = actions[-1]
+            if isinstance(action.get("click"), str) and action["click"].startswith("[data-uxb~="):
+                # Data-block marks intentionally repeat for list-row controls.
+                # Treat the first visible row as the source-scoped target,
+                # without enabling a text fallback or a different block.
+                action = dict(action, repeatedBlock=True)
+            paths.setdefault(path, dict(to=dest, action=action, source=source, units=row.get("units", []),
+                                        batch=file.stem, requests=requests, requestLog=request_log,
+                                        submits=submits, **edge_origin))
 
     edges, reached = [], {(): ("root", [])}
     for path, edge in sorted(paths.items(), key=lambda item: len(item[0])):
@@ -152,8 +162,6 @@ def experiments(graph):
         if any(False in nodes[k]["requests"].values() for k in e["prefix"]):
             continue
         for key, recorded in e["requests"].items():
-            if any(not seen for k, seen in e["requests"].items() if k != key):
-                continue
             neighbors = [(e, "repeat")]
             neighbors += [(b, "peer") for b in outgoing[e["start"]]
                           if b != e and key in b["requests"]]
@@ -161,9 +169,12 @@ def experiments(graph):
                 neighbors += [(b, "next") for b in outgoing[e["to"]]]
             for b, relation in neighbors:
                 for mode in (("late", "failure") if recorded else ("pending", "failure")):
+                    occurrences = sum(max(1, int(r.get("occurrences", 1))) for r in e.get("requestLog", [])
+                                      if r.get("key") == key)
                     proposals.append(dict(path=e["prefix"] + [e["id"], b["id"]], relation=relation,
                                           endpoint=key, recorded=recorded, mode=mode,
-                                          formSubmit=key in e["submits"]))
+                                          formSubmit=key in e["submits"],
+                                          targetOccurrences=occurrences or 1))
     # Spend small budgets on in-flight writes and distinct continuations first.
     proposals.extend(probes.variations(graph, proposals))
     return sorted(proposals, key=lambda p: (p["mode"] == "failure", p["recorded"],
@@ -190,9 +201,37 @@ def _click_case(plan, edges, arm, wait, fault):
             override = {"failure": dict(status=500), "pending": dict(pending=True),
                         "late": dict(recorded=True, hold="A"), "normal": dict(recorded=True)}[fault]
             replies.append(dict(endpoint=key, required=True, **override))
-        elif i > trigger:
-            # A new, previously unrecorded request must not reach the server.
-            replies = [dict(endpoint=k, pending=True) for k, seen in edge.get("requests", {}).items() if not seen]
+        # Every other request emitted by the same operation stays in the
+        # background. Recorded responses are replayed from the seed; an
+        # unrecorded response is held without contacting the backend.
+        seen_background = set()
+        for observed in edge.get("requestLog", []):
+            other = observed.get("key")
+            if not other or other in seen_background:
+                continue
+            seen_background.add(other)
+            # A request to the target endpoint emitted by a later clicked
+            # action is part of the experiment, not background traffic. For an
+            # unrecorded write it must stay pending so repeatedPending can be
+            # attributed to this later step instead of being auto-backgrounded.
+            if other == key:
+                if i > trigger:
+                    replies.append(dict(endpoint=key, **(
+                        dict(recorded=True) if observed.get("recorded") else dict(pending=True)
+                    )))
+                continue
+            if observed.get("recorded"):
+                replies.append(dict(endpoint=other, background=True, recorded=True))
+            else:
+                replies.append(dict(endpoint=other, background=True, pending=True))
+        if not edge.get("requestLog"):
+            for other, seen in edge.get("requests", {}).items():
+                if other == key:
+                    if i > trigger and not seen:
+                        replies.append(dict(endpoint=key, pending=True))
+                    continue
+                if not seen and other not in seen_background:
+                    replies.append(dict(endpoint=other, background=True, pending=True))
         action = edge["action"]
         if i > trigger and arm == "probe":
             action = dict(action, follow=True)
@@ -249,13 +288,35 @@ def assess(plan, rows, stable):
     guard = None
     for arm in ("control", "probe"):
         row = rows.get("transition:" + plan[arm])
-        if not row or not row.get("trace") or row.get("actionErrors") or row.get("skippedActions"):
-            return "inconclusive", f"{arm}: incomplete action"
+        if not row or not row.get("trace"):
+            return "inconclusive", f"{arm}: incomplete action (missing trace)"
+        if row.get("actionErrors"):
+            failures = row.get("actionFailures") or []
+            if failures:
+                first = failures[0]
+                detail = f"[{first.get('code') or first.get('kind')}] {first.get('detail') or ''}".strip()
+            else:
+                detail = str(row["actionErrors"][0])[:180]
+            return "inconclusive", f"{arm}: incomplete action {detail}".strip()
+        if row.get("skippedActions"):
+            detail = row["skippedActions"][0].get("reason") or "skipped"
+            return "inconclusive", f"{arm}: incomplete action (skipped: {detail})"
         trace = row["trace"]
         traces[arm] = trace
         late = arm == "probe" and plan["mode"] == "late"
         if trace["blocked"] or trace["unused"]:
-            return "inconclusive", f"{arm}: unmatched request"
+            records = trace["blocked"] or trace["unused"]
+            detail = records[0] if isinstance(records, list) and records else records
+            if isinstance(detail, dict):
+                message = detail.get("message") or detail.get("reason") or "request not observed"
+                key = detail.get("key") or detail.get("endpoint")
+                step = detail.get("step")
+                if key and str(key) not in str(message):
+                    message = f"{key}: {message}"
+                if isinstance(step, int) and f"step {step + 1}" not in str(message):
+                    message = f"{message} at step {step + 1}"
+                detail = message
+            return "inconclusive", f"{arm}: request isolation failed: {detail}"
         if plan["relation"] in ("query", "dialog", "interrupt", "model"):
             continue
         if plan.get("background"):
@@ -279,28 +340,29 @@ def assess(plan, rows, stable):
                 r.get("serialRetry") and r["status"] == 500 and r.get("finishedAtStep") == index
                 for r in first[1:]):
             first = first[:1]
-        if len(first) != 1:
-            return "inconclusive", f"{arm}: ambiguous trigger"
-        event, = first
-        if late:
-            if event.get("deliveredAtStep") != index + 2 or event.get("finishedAtStep") != index + 2:
-                return "inconclusive", "late delivery not verified"
-        elif plan["mode"] == "pending":
-            if event["status"] != "pending" or "finishedAtStep" in event:
-                return "inconclusive", f"{arm}: request did not remain pending"
-        elif event.get("finishedAtStep") != index:
-            return "inconclusive", f"{arm}: response timing not verified"
-        elif failure and event["status"] != 500:
-            return "inconclusive", f"{arm}: expected HTTP 500"
+        expected_targets = int(plan.get("targetOccurrences", 1) or 1)
+        if len(first) != expected_targets:
+            return "inconclusive", f"{arm}: request trigger count mismatch for {endpoint} at step {index + 1} (expected {expected_targets}, observed {len(first)})"
+        for event in first:
+            if late:
+                if event.get("deliveredAtStep") != index + 2 or event.get("finishedAtStep") != index + 2:
+                    return "inconclusive", "late delivery not verified"
+            elif plan["mode"] == "pending":
+                if event["status"] != "pending" or "finishedAtStep" in event:
+                    return "inconclusive", f"{arm}: request did not remain pending"
+            elif event.get("finishedAtStep") != index:
+                return "inconclusive", f"{arm}: response timing not verified"
+            elif failure and event["status"] != 500:
+                return "inconclusive", f"{arm}: expected HTTP 500"
         events[arm] = [r for r in target if r["step"] == index + 1]
         boundary = trace["checkpoints"][index + 1].get("guard")
         if boundary:
-            if (arm != "probe" or boundary.get("kind") not in {"disabled", "loading-mask", "dialog"}
+            if (arm != "probe" or boundary.get("kind") not in probes.OPERATION_GUARD_KINDS
                     or boundary.get("confirmedMs", 0) < 600
                     or any(r["step"] == index + 1 for r in trace["requests"])
                     or not trace["checkpoints"][index + 1].get("image")):
                 return "inconclusive", f"{arm}: unverified guard"
-            guard = boundary["kind"]
+            guard = boundary.get("code") or boundary["kind"]
             continue
         if plan["recorded"] and plan["relation"] != "next":
             if len(events[arm]) != 1 or events[arm][0].get("finishedAtStep") != index + 1:
@@ -365,6 +427,12 @@ def summarize(out, graph, selected, seconds, report, *, planned=None, planner=No
             button = edges[pair["path"][-1]]["action"]["click"]
             groups[pair["reason"], pair["endpoint"], button].append(pair)
     counts = Counter(p["status"] for p in selected)
+    inconclusive_by_reason = Counter(inconclusive_category(p["reason"]) for p in selected if p["status"] == "inconclusive")
+    guards_by_reason = Counter(p["reason"] for p in selected if p["status"] == "guarded")
+    action_failure_by_reason = Counter(
+        failure.get("code") or failure.get("kind") or "action-failed"
+        for row in rows.values() for failure in (row.get("actionFailures") or [])
+    )
     # A blocked retry after a settled failure can itself be a finding.
     # Keep it reviewable without claiming we clicked the disabled control.
     blocked_findings = sum(p["reason"] == probes.STUCK for p in selected)
@@ -437,13 +505,45 @@ def summarize(out, graph, selected, seconds, report, *, planned=None, planner=No
         lines += ["## 未能判定的原因", ""]
         reasons = Counter(p["reason"] for p in selected if p["status"] == "inconclusive")
         lines.extend(f"- {reason} × {n}" for reason, n in reasons.items())
+        lines += ["", "| 归类 | 数量 |", "|---|---:|"]
+        lines += [f"| {reason} | {n} |" for reason, n in sorted(inconclusive_by_reason.items())]
     write_text(out / "REPORT.md", "\n".join(lines) + "\n")
+    metrics = dict(depth_planned=planned, depth_selected=len(selected), depth_replays=len(rows),
+                   depth_completed=completed, depth_reviewable=reviewable,
+                   depth_inconclusive_by_reason=dict(inconclusive_by_reason),
+                   depth_candidates=counts["candidate"], depth_review_groups=len(groups),
+                   depth_reviewed_by_llm=0, depth_guarded_by_reason=dict(guards_by_reason),
+                   depth_action_failure_by_reason=dict(action_failure_by_reason))
     write_json(out / "results.json", dict(pairs=selected, counts=counts, reviewGroups=reviews, seconds=seconds,
                                            planned=planned, replays=len(rows), edges=len(graph["edges"]),
                                            supplemental=len(graph.get("supplemental", [])), strategies=strategies,
                                            blockedFindings=blocked_findings, **({"planner": planner} if planner else {}),
-                                           evidence=dict(selected=len(selected), completed=completed, reviewable=reviewable)))
+                                           evidence=dict(selected=len(selected), completed=completed, reviewable=reviewable),
+                                           metrics=metrics))
     print(dict(counts))
+
+
+def inconclusive_category(reason):
+    text = str(reason).lower()
+    if "unstable baseline" in text:
+        return "unstable_baseline"
+    if "missing step image" in text or "missing image" in text:
+        return "missing_screenshot"
+    if "incomplete action" in text or "left its starting page" in text:
+        return "incomplete_action"
+    if "no recorded successful" in text or "no successful json" in text:
+        return "no_recorded_success_response"
+    if "no recorded response" in text or "unverified request sequence" in text:
+        return "background_or_target_not_recorded"
+    if "ambiguous trigger" in text or "trigger count mismatch" in text:
+        return "request_trigger_not_unique"
+    if "blocked" in text or "unmatched" in text or "isolation failed" in text or "unisolated" in text:
+        return "target_request_not_isolated"
+    if "timing" in text or "pending" in text or "delivery" in text or "sequence" in text:
+        return "response_timing_not_verified"
+    if "guard" in text or "busy" in text or "dialog" in text or "retry" in text:
+        return "operation_state_not_verified"
+    return "other"
 
 
 def run(args, *, pipeline=None):
@@ -497,6 +597,8 @@ def run(args, *, pipeline=None):
         report = _render(args, pipeline, graph, selected, out, budget, start)
         if future:
             extra, planner = future.result()
+            if pipeline and command and planner and planner.get("status") != "exported":
+                pipeline.record_model_call()
     if extra:
         remaining = int((budget or 600) - (time.monotonic() - start))
         replay_start = time.monotonic()

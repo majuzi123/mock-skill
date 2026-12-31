@@ -9,6 +9,13 @@ DRIFT = "automatic retry lost the query marker"
 RESIDUE = "discarded draft visible after reopening"
 REOPENED = "dismissed form reappeared after late failure"
 INTERFERENCE = "background read unlocked a pending submit"
+GUARD_KINDS = {"disabled", "loading-mask", "dialog", "disappeared", "hidden",
+               "selector-missing", "selector-invalid", "ambiguous-selector",
+               "page-navigated", "click-timeout", "action-failed"}
+# Only states produced by the page while an operation is in flight count as
+# operation restrictions. Broken selectors and click timeouts remain action
+# failures rather than product-state evidence.
+OPERATION_GUARD_KINDS = {"disabled", "loading-mask", "dialog", "disappeared"}
 DRAFT_CLOSED = "late response closed a new draft"
 DRAFT_CHANGED = "late response replaced a new draft"
 DRAFT_IN_LIST = "unsaved draft appeared in table after late response"
@@ -138,7 +145,11 @@ def specialized_case(plan, edges, arm):
             scenario.update(delayedRead=plan["background"], repeatTransition=True,
                             guardRelease=dict(edges[path[trigger]]["action"], optional=True))
         for i, eid in enumerate(path):
-            step(eid, edges[eid]["action"])
+            edge = edges[eid]
+            action = edge["action"]
+            if i > trigger and probe:
+                action = dict(action, follow=True)
+            step(eid, action)
             if i == trigger:
                 reply = dict(endpoint=plan["endpoint"], required=True)
                 if not probe:
@@ -150,6 +161,36 @@ def specialized_case(plan, edges, arm):
                 else:
                     reply.update(hold="A", submitEnvelope=True)
                 steps[-1]["respond"].append(reply)
+            # A later planned click can legitimately emit the same endpoint.
+            # Attribute it to this step instead of letting it fall through as
+            # generic background traffic or an unmatched request.
+            seen = {r["endpoint"] for r in steps[-1]["respond"]}
+            for observed in edge.get("requestLog", []):
+                other = observed.get("key")
+                if not other or other in seen:
+                    continue
+                seen.add(other)
+                if other == plan["endpoint"]:
+                    reply = dict(endpoint=other, required=True, **(dict(recorded=True) if observed.get("recorded")
+                                  else dict(pending=True)))
+                elif observed.get("recorded"):
+                    reply = dict(endpoint=other, background=True, recorded=True)
+                else:
+                    reply = dict(endpoint=other, background=True, pending=True)
+                steps[-1]["respond"].append(reply)
+            if not edge.get("requestLog"):
+                for other, seen_before in edge.get("requests", {}).items():
+                    if other in seen:
+                        continue
+                    seen.add(other)
+                    if other == plan["endpoint"]:
+                        reply = dict(endpoint=other, required=True,
+                                     **(dict(recorded=True) if seen_before else dict(pending=True)))
+                    elif seen_before:
+                        reply = dict(endpoint=other, background=True, recorded=True)
+                    else:
+                        reply = dict(endpoint=other, background=True, pending=True)
+                    steps[-1]["respond"].append(reply)
             if i == trigger + 1 and plan.get("background"):
                 steps[-1]["outcome"] = "pending"
         if plan["expect"] == "draft":
@@ -202,7 +243,7 @@ def assess_special(plan, traces):
         return "inconclusive", "missing variation checkpoint"
     if plan["relation"] == "dialog":
         for arm, cp in points.items():
-            if any(r["step"] >= 0 for r in traces[arm]["requests"]):
+            if any(r["step"] >= 0 and not r.get("background") for r in traces[arm]["requests"]):
                 return "inconclusive", "dialog has unisolated requests"
             if [p.get("dialog") for p in cp] != [True, False, True] or not cp[1].get("draftVerified"):
                 return "inconclusive", "dialog lifecycle not verified"
@@ -221,7 +262,7 @@ def assess_special(plan, traces):
     for arm, t in traces.items():
         probe = arm == "probe"
         cp = points[arm]
-        events = [e for e in t["requests"] if e["step"] >= 0]
+        events = [e for e in t["requests"] if e["step"] >= 0 and not e.get("background")]
         if any(e["key"] != plan["endpoint"] or e.get("cancelled") or e.get("via") != "mock"
                or e["step"] > 2 for e in events):
             return "inconclusive", "unisolated query"
@@ -235,7 +276,7 @@ def assess_special(plan, traces):
             return "inconclusive", "first result not verified"
         if not probe or not retry:
             if probe and not b and not last and confirmed_guard(cp[1]):
-                return "guarded", cp[1]["guard"]["kind"]
+                    return "guarded", cp[1]["guard"].get("code") or cp[1]["guard"]["kind"]
             if (last or len(b) != 1 or b[0].get("query") != "B" or b[0]["status"] != 200 or
                     b[0].get("finishedAtStep") != 1 or not result(cp[1], "B")):
                 return "inconclusive", "second result not verified"
@@ -255,7 +296,7 @@ def assess_special(plan, traces):
                 if (cp[0].get("busy") is False and cp[1].get("busy") and cp[2].get("busy")
                         and cp[2].get("input") == "B" and cp[2]["guard"]["kind"] != "dialog"):
                     return "candidate", STUCK
-                return "guarded", cp[2]["guard"]["kind"]
+                return "guarded", cp[2]["guard"].get("code") or cp[2]["guard"]["kind"]
             if (len(last) != 1 or last[0].get("query") != "B" or last[0]["status"] != 200 or
                     last[0].get("finishedAtStep") != 2 or not result(cp[2], "B")):
                 return "inconclusive", "retry result not verified"
@@ -268,10 +309,25 @@ def assess_model(plan, traces, points):
     draft = plan["expect"] == "draft"
     trigger = plan["trigger"] - 1
     release = len(plan["path"]) + int(draft)
+    expected_targets = int(plan.get("targetOccurrences", 1) or 1)
+    expected_by_step = {trigger: expected_targets}
+    for row in plan.get("targetCounts", []):
+        expected_by_step[int(row["step"]) - 1] = int(row["expected"])
+    expected_by_step[trigger] = expected_targets
+    operation_guard = None
     for arm, trace in traces.items():
         cp = points[arm]
-        if len(cp) != release + 2 or any(c.get("guard") for c in cp):
+        if len(cp) != release + 2:
             return "inconclusive", "incomplete model path"
+        guards = [(index, point["guard"]) for index, point in enumerate(cp, 1) if point.get("guard")]
+        for index, guard in guards:
+            if (arm != "probe" or index <= trigger + 1 or guard.get("kind") not in OPERATION_GUARD_KINDS
+                    or guard.get("confirmedMs", 0) < 600 or not cp[index - 1].get("image")):
+                return "inconclusive", f"{arm}: unverified operation guard"
+            code = guard.get("code") or guard["kind"]
+            if operation_guard and operation_guard != code:
+                return "inconclusive", "inconsistent operation guards"
+            operation_guard = code
         if any(not cp[i-1].get("dialog") or cp[i].get("dialog") is not False for i in plan["cancellations"]):
             return "inconclusive", "dialog dismissal not verified"
         if plan.get("background"):
@@ -280,20 +336,65 @@ def assess_model(plan, traces, points):
                     or reads[0].get("finishedAtStep") != trigger+1 or reads[0].get("cancelled")):
                 return "inconclusive", "background read not verified"
         events = [r for r in trace["requests"] if r["step"] >= 0]
-        target = [r for r in events if r["key"] == plan["endpoint"] and r["step"] == trigger]
-        if (len(target) != 1 or target[0]["via"] != "mock" or
-                any(e.get("cancelled") or (e is not target[0] and
-                    (e.get("via") != "seed" or not 200 <= e["status"] < 300 or "finishedAtStep" not in e))
-                    for e in events)):
-            return "inconclusive", "unverified request sequence"
-        event, = target
-        if arm == "control":
-            if event["status"] != "pending" or "finishedAtStep" in event:
-                return "inconclusive", "control did not remain pending"
-        elif (event.get("deliveredAtStep") != release or event.get("finishedAtStep") != release or
-              (event["status"] != 500 if plan["mode"] == "late-error" else
-               not isinstance(event["status"], int) or not 200 <= event["status"] < 300)):
-            return "inconclusive", "old response timing not verified"
+        endpoint_events = [r for r in events if r["key"] == plan["endpoint"]]
+        for event in endpoint_events:
+            if event.get("background"):
+                return ("inconclusive",
+                        f"{arm}: target endpoint treated as background ({plan['endpoint']} "
+                        f"at step {event['step'] + 1})")
+        by_step = {}
+        for event in endpoint_events:
+            by_step.setdefault(event["step"], []).append(event)
+        for index, expected in expected_by_step.items():
+            observed = by_step.get(index, [])
+            if len(observed) != expected:
+                kind = "trigger count" if index == trigger else "request count"
+                return ("inconclusive",
+                        f"{arm}: target {kind} mismatch for {plan['endpoint']} at step {index + 1} "
+                        f"(expected {expected}, observed {len(observed)})")
+        for index, observed in by_step.items():
+            if index not in expected_by_step and observed:
+                return ("inconclusive",
+                        f"{arm}: target request count mismatch for {plan['endpoint']} at step {index + 1} "
+                        f"(expected 0, observed {len(observed)})")
+        target = by_step.get(trigger, [])
+        attributed = [event for index, observed in by_step.items() if index != trigger for event in observed]
+        for event in target:
+            if event.get("cancelled") or event.get("via") != "mock":
+                return "inconclusive", f"{arm}: target request unverified at step {trigger + 1}"
+            if arm == "control":
+                if event["status"] != "pending" or "finishedAtStep" in event:
+                    return "inconclusive", "control did not remain pending"
+            elif (event.get("deliveredAtStep") != release or event.get("finishedAtStep") != release or
+                  (event["status"] != 500 if plan["mode"] == "late-error" else
+                   not isinstance(event["status"], int) or not 200 <= event["status"] < 300)):
+                return "inconclusive", "old response timing not verified"
+        for event in attributed:
+            if event.get("cancelled") or event.get("via") != "mock":
+                return ("inconclusive",
+                        f"{arm}: repeated target unverified ({plan['endpoint']} at step {event['step'] + 1})")
+            if event.get("status") != "pending" and (
+                    not isinstance(event.get("status"), int) or not 200 <= event["status"] < 300):
+                return ("inconclusive",
+                        f"{arm}: repeated target response unverified ({plan['endpoint']} "
+                        f"at step {event['step'] + 1})")
+        target_ids = {id(event) for event in target + attributed}
+        for event in events:
+            if id(event) in target_ids:
+                continue
+            if event.get("cancelled"):
+                return ("inconclusive",
+                        f"{arm}: unrelated request cancelled ({event.get('key')} at step {event['step'] + 1})")
+            if not event.get("background"):
+                return ("inconclusive",
+                        f"{arm}: unverified request sequence ({event.get('key')} at step {event['step'] + 1})")
+            if event.get("via") == "seed":
+                if not isinstance(event.get("status"), int) or "finishedAtStep" not in event:
+                    return ("inconclusive",
+                            f"{arm}: background replay incomplete ({event.get('key')} at step {event['step'] + 1})")
+            elif event.get("via") != "background-pending" or event.get("status") != "pending":
+                return ("inconclusive",
+                        f"{arm}: background request unrecorded ({event.get('key')} at step {event['step'] + 1})")
         if draft:
             before = cp[release-1]
             if (not before.get("draftVerified") or not before.get("residue") or
@@ -313,13 +414,15 @@ def assess_model(plan, traces, points):
             return "candidate", DRAFT_CHANGED
         if not last.get("residue"):
             return "inconclusive", "draft field not observed"
+    if operation_guard:
+        return "guarded", operation_guard
     return "observed", "model sequence replayed, compare evidence"
 
 
 def assess_interrupt(plan, traces, points):
     guards = []
     for arm, cp in points.items():
-        events = [r for r in traces[arm]["requests"] if r["step"] >= 0]
+        events = [r for r in traces[arm]["requests"] if r["step"] >= 0 and not r.get("background")]
         if len(cp) != 4 or len(events) != 1:
             return "inconclusive", "interruption not isolated"
         event, = events
@@ -332,7 +435,7 @@ def assess_interrupt(plan, traces, points):
         elif event["status"] != 500 or event.get("deliveredAtStep") != 3 or event.get("finishedAtStep") != 3:
             return "inconclusive", "late failure not verified"
         if confirmed_guard(cp[2]):
-            guards.append(cp[2]["guard"]["kind"])
+            guards.append(cp[2]["guard"].get("code") or cp[2]["guard"]["kind"])
         elif cp[2].get("dialog") is not False:
             return "inconclusive", "dialog dismissal not verified"
     if guards:
@@ -348,5 +451,5 @@ def assess_interrupt(plan, traces, points):
 
 def confirmed_guard(cp):
     guard = cp.get("guard", {})
-    return (guard.get("kind") in {"disabled", "loading-mask", "dialog"} and
+    return (guard.get("kind") in OPERATION_GUARD_KINDS and
             guard.get("confirmedMs", 0) >= 600 and cp.get("image"))

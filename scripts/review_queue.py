@@ -76,8 +76,25 @@ def validate(packet: dict, result: dict, *, require_issue_key: bool = False, fin
                 errors.append("proven finding must cite this packet's changed screenshot")
     if result.get("verdict") == "finding" and not findings:
         errors.append("verdict=finding requires findings")
+    depth = packet.get("depthEvidence") or {}
+    is_depth_finding = bool(depth) and result.get("verdict") == "finding"
 
     for finding in findings:
+        if is_depth_finding:
+            trace = finding.get("depthTrace")
+            if not isinstance(trace, dict):
+                errors.append("depth finding needs depthTrace with controlId, probeId, endpoint, operationPath and screenshots")
+            else:
+                for field in ("controlId", "probeId", "endpoint"):
+                    if trace.get(field) != depth.get(field):
+                        errors.append(f"depthTrace {field} must match the packet")
+                expected_path = depth.get("operationPath") or []
+                if trace.get("operationPath") != expected_path:
+                    errors.append("depthTrace operationPath must match the packet")
+                shots = trace.get("screenshots")
+                if (not isinstance(shots, list) or not shots
+                        or any(not isinstance(shot, str) or shot not in expected_images for shot in shots)):
+                    errors.append("depthTrace screenshots must cite inspected images from this packet")
         if compare and "contrastWith" in finding:
             others = finding["contrastWith"]
             if (not isinstance(others, list)
@@ -305,6 +322,7 @@ def accept(run, ledger_path, ledger, entries, packets, results, *, compare=False
                 "impact": finding.get("impact"),
                 "recommendation": finding.get("recommendation"),
                 "evidence": finding.get("evidence") or [],
+                **({"depthTrace": finding["depthTrace"]} if finding.get("depthTrace") else {}),
                 "status": "pending",
             })
         write_json(run / "transition-results" / f"{tid}.json", result)
@@ -326,14 +344,15 @@ def accept(run, ledger_path, ledger, entries, packets, results, *, compare=False
     coverage["transitionCoverage"] = {"total": len(ledger["entries"]), "reviewed": reviewed}
     write_json(run / "coverage-report.json", coverage)
     metadata = run / "reuse-context.json"
+    ids = list(by_id)
+    receipt = {"schemaVersion": 1, "kind": "review-batch", "ids": ids, "compare": compare}
     if metadata.exists():
         if not __package__:
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from scripts.review_reuse import digest, signature
-        ids = list(by_id)
         ordered = sorted(results, key=lambda r: ids.index(r["transitionId"]))
-        receipt = {"compare": compare, "ids": ids, "signature": signature(run, packets, load_json(metadata)), "results": digest(ordered)}
-        write_json(run / "review-batches" / (ids[0] + ".json"), receipt)
+        receipt.update(signature=signature(run, packets, load_json(metadata)), results=digest(ordered))
+    write_json(run / "review-batches" / (ids[0] + ".json"), receipt)
     return reviewed
 
 

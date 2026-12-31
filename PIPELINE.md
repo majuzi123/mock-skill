@@ -152,12 +152,29 @@ flowchart TD
 | `links` | 分析组件与字段流向，探测点击后才出现的数据 | `2-links/graph.json`、`flow.json`、`probe.json` |
 | `checklist` | 基于响应结构和字段使用位置生成变体 | `3-checklist/fields.json` |
 | `render-checklist` | 注入接口异常和字段变体，逐层验证按钮与内容块，合并重复画面 | `3-checklist/blocks.json`、`5-render/endpoints/`、`fields/`、`clicks*/` |
-| `propose` | 找到尚未出现的内容块，有需要时交给模型提出触发方案 | `4-propose/targets.json`、`candidates.json` |
-| `render-proposals` | 在浏览器里验证补充方案，空方案跳过 | `5-render/llm/` |
+| `propose` | 找到尚未出现的内容块，按目标分批交给模型提出触发方案 | `4-propose/targets.json`、`candidates.json`、`skipped.json` |
+| `render-proposals` | 校验候选可执行性并在浏览器里验证；对低命中页面做有界补提 | `4-propose/proposal-ledger.json`、`5-render/llm/`、`5-render/llm-supplement/` |
 | `checks` | 汇集单状态问题，比较正常、加载、空数据、失败等状态 | `6-checks/page-problems.json`、`relations.json` |
 | `depth` | 根据实际点击路径比较请求等待、延迟、失败后的操作与反馈 | 默认 `transitions/`，功能图模式 `functional/` |
-| `review` | 依据成因、正常页和异常页截图按 UX 规则走查广度状态 | `7-review/` |
-| `summary` | 统计覆盖、检查结果与深度执行情况 | `SUMMARY.md`、`summary.json` |
+| `review` | 走查广度状态，并把可复核深度对照作为 `DR-*` 包纳入同一队列 | `7-review/` |
+| `summary` | 统计覆盖、检查结果、深度质量、失败原因、耗时和稳定性 | `SUMMARY.md`、`summary.json`、`summary/quality-metrics.json` |
+
+### 证据增强、失败归类和指标
+
+**模型补充提案。** `propose` 要求模型按目标分批处理，每批最多 12 个目标；每个目标必须至少有一个候选，或在 `skipped.json` 写明不可达理由，不能因目标多而静默遗漏。候选先做结构校验，再在真实状态下按步检查可见性和唯一性。同名行按钮用 `within` 限定容器；`or` 只能在主选择器没有可见匹配且回退选择器唯一可见时使用，主选择器匹配多个可见元素时直接失败。首轮目标命中率低于 70% 或整页没有首轮候选时，`render-proposals` 可按 `--propose-supplement-budget`（默认 8，0 关闭）发起一次有界的定向补提；补提按执行形状去重，不重复首轮动作。`proposal-ledger.json` 保存目标、候选、执行、动作错误、新状态、真实内容块命中，以及 `no-proposal`、`proposal-rejected`、`operation-restricted`、`proposal-invalid`、`executed-not-hit` 等最终原因。只有本次运行新显示的目标内容块计入命中，同一内容块被多个候选或重复状态再次显示时只计一次。
+
+**多请求深度对照。** 一次点击发出多个接口时，目标接口仍按对照目的执行 pending、HTTP 500 或 delayed；同次操作的其他请求作为背景请求，有录制响应的按正常种子回放，没有录制响应的保持 pending，不访问真实后端，也不生成成功回包。目标接口在同一操作中触发多次时，按请求发生步骤和操作归属核对次数；只有步骤、次数和实验目标仍无法唯一对应时才记为 `request_trigger_not_unique` 或请求隔离失败，并在原因中写明接口和步骤。任何回放继续使用当次运行隔离的登录态和缓存，不跨项目、跨路由共享。
+
+**受限期与动作失败分开。** 请求挂起后，控件在至少 600 毫秒的两次采样中持续禁用、被加载遮罩挡住、被弹窗/抽屉遮挡，或沿已知路径消失，归为 `guarded`，不冒充点击成功，也不归入证据不足。选择器匹配不到、隐藏、歧义、点击超时、页面跳转和通用动作失败保存在 `actionFailures` 与 `actionErrors` 中；它们会进入明确的失败原因分布，但不会被当成产品受限证据。第一次定位失败时不会静默改点另一个同名按钮。
+
+**深度证据进入走查。** 默认 V4 走查除广度状态外，会把 `observed`、`candidate` 和 `guarded` 的深度对照构造成 `DR-*` 包。每包含页面与操作路径、对照组和实验组逐步截图、逐步请求时序、操作错误、受限原因和可见差异。重点检查三类问题：加载中或加载失败时提交/保存按钮仍可用且只给出与状态无关的校验；请求未结束时同一操作或同一行可重复发出写请求；查询、重置或筛选并发导致旧响应覆盖新结果。finding 必须保留 `depthTrace`，其中 `controlId`、`probeId`、`endpoint`、`operationPath` 和 `screenshots` 与包一致；证据不足的包不能提交 finding。深度结果与广度结果再按页面、接口、操作和现象归并根因，原始 finding、issueKey 和根因组分别计数。
+
+**质量、耗时与稳定性口径。** 汇总在 `summary/quality-metrics.json`，字段分为四组：
+
+- 提案：`propose_targets`、`propose_candidates`、`propose_executed`、`propose_action_errors`、`propose_same_as_baseline`、`propose_new_states`、`propose_state_yield`、`propose_content_hits`、`propose_skipped_by_reason`。
+- 深度：`depth_planned`、`depth_selected`、`depth_replays`、`depth_completed`、`depth_reviewable`、`depth_inconclusive_by_reason`、`depth_candidates`、`depth_review_groups`、`depth_reviewed_by_llm`，另列受限原因和动作失败原因。
+- 审查：`review_findings_raw`、`review_issue_keys`、`review_root_causes`、`review_batch_count`、`review_batches_with_compare`、`review_false_positive_sample_count`。可人工归并的根因字段保留页面、接口、操作、现象、finding 编号和 transition 编号。
+- 时间与稳定性：`auto_seconds` 是已记录的非审查阶段耗时之和，包含提案、渲染、深度和检查，不把并行子任务的累计占用再相加；`review_seconds` 是审查阶段实际经过时间；`wall_seconds` 是从本轮第一次启动到生成汇总的实际跨度；`model_calls` 统计实际启动的模型命令，包含提案、整页规划和审查；`model_review_batches` 来自逐批回执。`pending`、`missing_screenshots` 和 `needs_runtime_check` 单独报告，后者不会混入待审数量。
 
 ### 默认流程与可选功能图
 
@@ -285,7 +302,7 @@ python3 main.py transitions --from-run "$OUT" --stage run --out "$WORK/transitio
 
 1. 用已成功执行的点击序列及其页面结果建图。保留操作前缀，只有同批次明确合并的状态才共享目标节点。排除跳转离页、缺少前缀、依赖自定义返回或含有非点击动作的路径。
 2. 选取已验证能触发请求的边。若正常操作在末步实际发出唯一一条模拟表单写请求并出现成功提示或关闭表单，而故障回放只报目标请求未命中，保留该边用于规划，在图中标注 `controlOnly`。两条深度路径仍须独立验证请求和时序。沿原路径到达该边，再尝试重复点击、从同一状态点击另一个触发相同接口的按钮，或继续点击目标状态的出边。新组合仍需浏览器验证。没有满足条件的路径或入口时可能得到零组。
-3. 有正常录制的请求，用相同操作比较正常响应、首请求延迟至后续操作完成才返回、首请求返回 HTTP 500。无录制的请求，固定首请求为等待或 500，比较仅等待和再操作。未匹配的交互请求会被拦截。模拟期间不验证真实写入。
+3. 有正常录制的请求，用相同操作比较正常响应、首请求延迟至后续操作完成才返回、首请求返回 HTTP 500。无录制的请求，固定首请求为等待或 500，比较仅等待和再操作。同次操作的其他接口优先按录制种子正常回放，无录制时保持 pending；目标接口只有确实无法隔离时才判为证据不足。持续禁用、遮罩/弹窗遮挡和按钮消失记为操作受限，选择器不存在或歧义、点击超时和页面跳转作为动作失败单列。模拟期间不验证真实写入。
 4. HTTP 500 后等待至少 1.6 秒没有同一接口的新请求，再继续操作，额外推进页面时钟最多 6.4 秒。仅将同一步内依次完成且 URL 和请求体一致的失败重发归到原操作，GET 请求允许单个 13 位 `_t` 时间戳变化。无法区分重试或等待超限时标记证据不足。
 
 **异常转换对照**
@@ -360,8 +377,10 @@ python3 main.py functions --config examples/vue3-element-admin.json \
 | 哪些是程序发现 | `6-checks/page-problems.json` 保存原始条目。汇总按路由、检查名和描述前 70 字符去重，另列 `request-error-uncaught`。`6-checks/relations.json` 保存不同成因之间的反馈冲突 |
 | 默认多步对照是否有效 | 查看 `summary.json` 中的 `depth.mode`、`depth.folder`、`depth.evidence`。对应目录下 `results.json` 分开统计完成操作、控件受限、待复核和证据不足。`render/report.json` 保留请求和截图引用 |
 | 可选功能图是否有效 | `functional/results.json` 记录断言和复核组，`functional/ux-checks.json` 保存通用 UX 检查证据，`functional/render/` 保存逐步截图与请求。`functional/budget.json` 解释数量与时间筛选 |
+| 模型提案损失在哪里 | `4-propose/proposal-ledger.json` 按目标列出提出、执行、命中及失败原因；`supplement-decision.json` 记录二轮补提的目标、预算、去重和拒绝。`5-render/llm*/report.json` 保留动作错误及 `targetReached` |
+| 深度证据是否可复核 | `transitions/results.json` 的 `evidence` 和 `metrics` 分别给出计划、完成、可复核、证据不足原因和受限原因；`7-review/preview/run/transition-packets/DR-*.json` 是进入模型审查的逐步对照包 |
 | 模型报了多少问题 | `reviewFindings` 是合并后的发现条数，`reviewObservations` 是观察条数，`reviewAffectedTransitions` 是涉及的转换数。未走查时这些字段可为 `null` |
-| 时间花在哪里 | `--profile-render` 在实际渲染的 `5-render/<批次>/` 和深度目录的 `render/` 下写入 `timing.json`。`wallMs` 是渲染经过时间，`slotMs` 是并发任务占用时间之和。用 `performance.json` 辅助核对页面打开与复用 |
+| 时间花在哪里 | `summary/quality-metrics.json` 分别给出实际跨度 `wall_seconds`、自动累计 `auto_seconds`、模型审查 `review_seconds`、模型调用数和审查批次。`--profile-render` 另在渲染目录写入 `timing.json`；`wallMs` 是该次渲染经过时间，`slotMs` 是并发任务占用时间之和，两者不能直接相减 |
 
 比较两版覆盖时，固定源码、路由、标记和候选集。用 [离线覆盖对照](FUNCTIONS.md#离线核对覆盖变化) 的 `scripts/compare_states.py` 检查跨批次去重后的 `distinctDOM`、消失的候选 `missingCases` 和未再触达的内容块 `missingUnits`。结合动作错误和截图判断是否漏测。状态总数上升也可能伴随关键路径丢失。
 
