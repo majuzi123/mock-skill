@@ -503,7 +503,11 @@ def test_display_contents_and_component_child_are_traceable_content_hits(tmp_pat
     route = "/content.html"
     markup = """<!doctype html>
     <div data-u="u1" style="display:contents"><span>Visible child</span></div>
+    <div data-u="u4" style="display:contents"><span style="display:none">Hidden child</span></div>
+    <div data-u="w4"><span data-u="w6">Only the first repeated component</span></div>
     <button id="open" onclick="document.querySelector('#slot').innerHTML='<div data-u=&quot;w2&quot;>Dialog body</div>'">Open</button>
+    <button id="other" onclick="document.querySelector('#other-state').textContent='other changed'">Other</button>
+    <div id="other-state"></div>
     <div id="slot"></div>"""
 
     class Handler(BaseHTTPRequestHandler):
@@ -525,12 +529,17 @@ def test_display_contents_and_component_child_are_traceable_content_hits(tmp_pat
         inventory = tmp_path / "inventory.json"
         write_json(inventory, dict(units=[
             dict(id="u1", tag="div", file="src/Page.vue", kind="branch", observable="marker"),
+            dict(id="u4", tag="div", file="src/Page.vue", kind="branch", observable="marker"),
             dict(id="w2", tag="div", file="src/components/DemoDialog.vue", kind="overlay", observable="marker"),
             dict(id="w3", tag="DemoDialog", file="src/Page.vue", kind="overlay", observable="marker"),
+            dict(id="w4", tag="RepeatedDialog", file="src/Page.vue", kind="overlay", observable="marker"),
+            dict(id="w5", tag="RepeatedDialog", file="src/Page.vue", kind="overlay", observable="marker"),
+            dict(id="w6", tag="span", file="src/components/RepeatedDialog.vue", kind="branch", observable="marker"),
         ]))
         candidates = tmp_path / "candidates.json"
         write_json(candidates, {route: [
             dict(id="open-dialog", source="llm", target="w3", actions=[dict(click="#open")]),
+            dict(id="ambiguous-component", source="llm", target="w5", actions=[dict(click="#other")]),
         ]})
         out = tmp_path / "out"
         subprocess.run(["node", "tools/explore.js", "--config", cfg, "--pages", route,
@@ -539,11 +548,16 @@ def test_display_contents_and_component_child_are_traceable_content_hits(tmp_pat
                        cwd=ROOT, check=True, capture_output=True)
         page = load_json(out / "report.json")[0]
         assert "u1" in page["baselineUnits"]
+        assert "u4" not in page["baselineUnits"]
         row = next(c for c in page["candidates"] if c["id"] == "llm:open-dialog")
         assert row["targetReached"] is True
         assert row["targetVisible"] == ["w3"]
         assert row["targetEvidence"]["w3"]["via"] == "component-child"
         assert row["targetEvidence"]["w3"]["witness"] == "w2"
+        ambiguous = next(c for c in page["candidates"] if c["id"] == "llm:ambiguous-component")
+        assert ambiguous["targetReached"] is False
+        assert ambiguous["targetVisible"] == []
+        assert "targetEvidence" not in ambiguous
     finally:
         server.shutdown()
 

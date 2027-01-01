@@ -41,7 +41,7 @@ def test_odd_budget_and_unavailable_control_never_run_half_a_pair():
 def test_deadline_keeps_started_pairs_but_no_new_groups(skill_root):
     subprocess.run(["node", "-e", """
       const assert = require("node:assert/strict");
-      const {groupBudget, groupOrder} = require("./tools/render-control");
+      const {groupBudget, deadlineReserve, groupOrder} = require("./tools/render-control");
       let t = 100;
       const admit = groupBudget(1, () => t);
       assert(admit("/a", "pair"));
@@ -57,6 +57,16 @@ def test_deadline_keeps_started_pairs_but_no_new_groups(skill_root):
       r = 500;
       assert(reserved("/a", "started"));
       assert(!reserved("/a", "late"));
+      assert.equal(deadlineReserve(30, 600000, 150000), 0);
+      assert.equal(deadlineReserve(500, 600000, 150000), 50000);
+      assert.equal(deadlineReserve(600, 600000, 150000), 150000);
+      let low = 0;
+      const short = groupBudget(30, () => low, deadlineReserve(30, 600000, 150000));
+      assert(short("/a", "pair"));
+      low = 29999;
+      assert(short("/a", "other"));
+      low = 30000;
+      assert(!short("/a", "late"));
       assert.deepEqual(groupOrder(["a1", "b1", "a2", "b2"], s => s[0]), [0, 2, 1, 3]);
     """], cwd=skill_root, check=True)
 
