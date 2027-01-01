@@ -296,6 +296,14 @@ function groupBudget(seconds, now = () => performance.now(), reserveMs = 0) {
   };
 }
 
+// A soft budget only needs to move earlier when letting another full browser
+// run finish would cross the surrounding hard deadline. Short budgets should
+// keep their full admission window.
+function deadlineReserve(seconds, hardMs, runMs) {
+  if (!seconds) return 0;
+  return Math.max(0, seconds * 1000 + runMs - hardMs);
+}
+
 // A shared control can appear far before some of its probes. Move every
 // member of a budget group together so the reserved hang window covers all
 // arms, not only the first one that happened to grab a browser slot.
@@ -312,4 +320,4 @@ function groupOrder(items, keyOf) {
   });
 }
 
-module.exports = { queue, network, observe, settlePage, retryWatch, assetCache, probeEntry, groupBudget, groupOrder, virtualClock, advance, settleVirtual };
+module.exports = { queue, network, observe, settlePage, retryWatch, assetCache, probeEntry, groupBudget, deadlineReserve, groupOrder, virtualClock, advance, settleVirtual };

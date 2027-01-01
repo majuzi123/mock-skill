@@ -20,7 +20,7 @@ const fs = require('fs');
 const HANG_MS = Number(process.env.EXPLORE_HANG_MS) || 150000; // hard limit for one page open
 const SELF_WATCH_MS = 7000; // how long the normal page is watched for content that changes on its own (looked at every half second)
 const path = require('path');
-const { queue, network, observe, settlePage, retryWatch, assetCache, groupBudget, groupOrder, virtualClock, advance, settleVirtual } = require('./render-control');
+const { queue, network, observe, settlePage, retryWatch, assetCache, groupBudget, deadlineReserve, groupOrder, virtualClock, advance, settleVirtual } = require('./render-control');
 const v8 = require('node:v8');
 const { createHash } = require('node:crypto');
 const { replay, targetState } = require('./function-runtime');
@@ -122,17 +122,27 @@ function fingerprintInPage(volatile) {
   }
   // 内容清单的标记：哪些打了 data-u 的内容现在是用户看得见的。
   // display: contents 的元素自己不生成布局盒，但子元素就在屏幕上，不能因此判为隐藏。
+  const hiddenBetween = (node, root) => {
+    for (let p = node; p && p !== root; p = p.parentElement) if (hiddenTree(p)) return true;
+    return false;
+  };
+  const laidOut = (el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && (el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
+  };
   const renderedUnit = (el) => {
     if (!visible(el)) return false;
-    const r = el.getBoundingClientRect();
-    const shownBox = r.width > 0 && r.height > 0 && (el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
-    if (shownBox) return true;
+    if (laidOut(el)) return true;
     if (getComputedStyle(el).display !== 'contents') return false;
     for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) if (hiddenTree(p)) return false;
-    return Boolean(el.textContent.trim()) || [...el.querySelectorAll('*')].some((child) => {
-      const box = child.getBoundingClientRect();
-      return box.width > 0 && box.height > 0 && (child.checkVisibility ? child.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
-    });
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      if (!node.textContent.trim() || hiddenBetween(node.parentElement, el)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      if ([...range.getClientRects()].some((box) => box.width > 0 && box.height > 0)) return true;
+    }
+    return [...el.querySelectorAll('*')].some((child) => !hiddenBetween(child, el) && laidOut(child));
   };
   const seen = new Set();
   for (const el of document.querySelectorAll('[data-u]')) {
@@ -264,7 +274,8 @@ async function main() {
   // The surrounding pipeline has a hard 600s watchdog. Leave one maximum
   // browser-open window after the soft cutoff so the last admitted group can
   // finish and be summarized instead of being killed mid-replay.
-  const admit = groupBudget(Number(opt['depth-seconds']), undefined, HANG_MS);
+  const depthSeconds = Number(opt['depth-seconds']) || 0;
+  const admit = groupBudget(depthSeconds, undefined, deadlineReserve(depthSeconds, 600000, HANG_MS));
   const expired = {};
   const cfg = JSON.parse(fs.readFileSync(opt.config, 'utf8'));
   const outDir = path.resolve(opt.out || 'explore-out');
@@ -356,13 +367,23 @@ async function main() {
     files.get(unit.file).add(unit.id);
   }
   const componentWitnesses = new Map();
+  const componentUses = new Map();
+  for (const unit of inventory) {
+    if (unit.observable !== 'marker' || !unit.tag || !/[A-Z-]/.test(unit.tag)) continue;
+    const name = normalizeComponent(unit.tag);
+    componentUses.set(name, (componentUses.get(name) || 0) + 1);
+  }
   for (const target of inventory) {
     if (target.observable !== 'marker' || !target.tag || !/[A-Z-]/.test(target.tag)) continue;
     const files = inventoryByStem.get(normalizeComponent(target.tag));
     if (!files || files.size !== 1) continue;
+    // The same component can be mounted in several source locations. A child
+    // marker from one instance cannot prove which of those wrappers is shown,
+    // so indirect evidence is only safe for a single recorded usage.
+    if (componentUses.get(normalizeComponent(target.tag)) !== 1) continue;
     const [file, ids] = [...files.entries()][0];
     const witnesses = new Set([...ids].filter((id) => id !== target.id));
-    if (witnesses.size) componentWitnesses.set(target.id, { file, witnesses });
+    if (witnesses.size) componentWitnesses.set(target.id, { file, witnesses, parent: target.parent || null });
   }
   // 靠文字认出来的内容：脚本里弹出的提示，以及被组件库挪走的气泡（标记带不过去）
   const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -378,6 +399,7 @@ async function main() {
       let changed = false;
       for (const [id, item] of componentWitnesses) {
         if (out.has(id)) continue;
+        if (item.parent && !out.has(item.parent)) continue;
         const witness = [...item.witnesses].find((candidate) => out.has(candidate));
         if (!witness) continue;
         out.add(id);
