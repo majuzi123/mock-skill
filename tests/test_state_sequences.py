@@ -88,6 +88,49 @@ def test_evidence_requires_clean_control_and_matching_payload():
     assert assess(plan, rows, True)[0] == "inconclusive"
 
 
+def test_plain_assess_rejects_target_request_at_an_extra_background_step():
+    plan = dict(control="a", probe="b", path=["e1", "e1"], mode="pending",
+                relation="repeat", recorded=False, endpoint=KEY, formSubmit=False,
+                targetOccurrences=1, followupOccurrences=1)
+    first = dict(via="mock", step=0, key=KEY, status="pending")
+    control = dict(trace=dict(requests=[first], checkpoints=[{}, {}], blocked=[], unused=[]))
+    probe = deepcopy(control)
+    probe["trace"]["requests"].append(dict(key=KEY, step=2, via="background-pending",
+                                           status="pending", background=True))
+    status, reason = assess(plan, {"transition:a": control, "transition:b": probe}, True)
+    assert status == "inconclusive"
+    assert reason == f"probe: target request count mismatch for {KEY} at step 3 (expected 0, observed 1)"
+
+
+def test_plain_assess_keeps_planned_followup_and_unrelated_background_compatible():
+    plan = dict(control="a", probe="b", path=["e1", "e1"], mode="pending",
+                relation="repeat", recorded=False, endpoint=KEY, formSubmit=False,
+                targetOccurrences=1, followupOccurrences=1)
+    first = dict(via="mock", step=0, key=KEY, status="pending")
+    background = dict(key=READ, step=0, via="background-pending", status="pending", background=True)
+    startup = dict(key=KEY, step=-1, via="seed", status=200, background=True, finishedAtStep=-1)
+    repeated = dict(key=KEY, step=1, via="mock", status="pending", repeatedPending=True)
+    control = dict(trace=dict(requests=[startup, first, background], checkpoints=[{}, {}], blocked=[], unused=[]))
+    probe = deepcopy(control)
+    probe["trace"]["requests"].append(repeated)
+    assert assess(plan, {"transition:a": control, "transition:b": probe}, True) == (
+        "observed", "repeat without form evidence")
+
+
+def test_plain_assess_rejects_target_followup_labelled_as_background():
+    plan = dict(control="a", probe="b", path=["e1", "e1"], mode="pending",
+                relation="repeat", recorded=False, endpoint=KEY, formSubmit=False,
+                targetOccurrences=1, followupOccurrences=1)
+    first = dict(via="mock", step=0, key=KEY, status="pending")
+    control = dict(trace=dict(requests=[first], checkpoints=[{}, {}], blocked=[], unused=[]))
+    probe = deepcopy(control)
+    probe["trace"]["requests"].append(dict(key=KEY, step=1, via="background-pending",
+                                           status="pending", background=True))
+    status, reason = assess(plan, {"transition:a": control, "transition:b": probe}, True)
+    assert status == "inconclusive"
+    assert reason == f"probe: target endpoint treated as background ({KEY} at step 2)"
+
+
 def test_late_requires_observed_order_and_no_cancellation():
     plan = dict(control="a", probe="b", path=["e1", "e2"], mode="late",
                 relation="peer", recorded=True, endpoint=READ)

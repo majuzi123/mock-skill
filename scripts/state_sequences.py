@@ -157,6 +157,12 @@ def experiments(graph):
     for e in nodes.values():
         outgoing[e["start"]].append(e)
     proposals = []
+    def request_count(edge, key):
+        rows = [row for row in edge.get("requestLog", []) if row.get("key") == key]
+        if rows:
+            return sum(max(1, int(row.get("occurrences", 1) or 1)) for row in rows)
+        return 1 if key in edge.get("requests", {}) else 0
+
     for e in nodes.values():
         # Never invent replies to unrecorded setup requests.
         if any(False in nodes[k]["requests"].values() for k in e["prefix"]):
@@ -169,12 +175,11 @@ def experiments(graph):
                 neighbors += [(b, "next") for b in outgoing[e["to"]]]
             for b, relation in neighbors:
                 for mode in (("late", "failure") if recorded else ("pending", "failure")):
-                    occurrences = sum(max(1, int(r.get("occurrences", 1))) for r in e.get("requestLog", [])
-                                      if r.get("key") == key)
                     proposals.append(dict(path=e["prefix"] + [e["id"], b["id"]], relation=relation,
                                           endpoint=key, recorded=recorded, mode=mode,
                                           formSubmit=key in e["submits"],
-                                          targetOccurrences=occurrences or 1))
+                                          targetOccurrences=request_count(e, key) or 1,
+                                          followupOccurrences=request_count(b, key)))
     # Spend small budgets on in-flight writes and distinct continuations first.
     proposals.extend(probes.variations(graph, proposals))
     return sorted(proposals, key=lambda p: (p["mode"] == "failure", p["recorded"],
@@ -227,8 +232,10 @@ def _click_case(plan, edges, arm, wait, fault):
         if not edge.get("requestLog"):
             for other, seen in edge.get("requests", {}).items():
                 if other == key:
-                    if i > trigger and not seen:
-                        replies.append(dict(endpoint=key, pending=True))
+                    if i > trigger:
+                        replies.append(dict(endpoint=key, **(
+                            dict(recorded=True) if seen else dict(pending=True)
+                        )))
                     continue
                 if not seen and other not in seen_background:
                     replies.append(dict(endpoint=other, background=True, pending=True))
@@ -341,10 +348,17 @@ def assess(plan, rows, stable):
                 return "inconclusive", f"{arm}: background delivery unverified"
         if len(trace["checkpoints"]) != len(plan["path"]) + int(late):
             return "inconclusive", f"{arm}: incomplete checkpoints"
+        # Background labels only describe why a request was held. A request
+        # to the experiment's target endpoint is still experiment evidence and
+        # must be attributed to exactly the planned step.
         target = [r for r in trace["requests"] if r["key"] == endpoint]
         if any(r.get("cancelled") for r in target):
             return "inconclusive", f"{arm}: request cancelled"
-        first = [r for r in target if r["step"] == index and r["via"] == "mock"]
+        by_step = defaultdict(list)
+        for event in target:
+            if isinstance(event.get("step"), int) and event["step"] >= 0:
+                by_step[event["step"]].append(event)
+        first = by_step.get(index, [])
         window = trace["checkpoints"][index].get("retryWindow")
         failure = plan["mode"] == "failure" and (arm == "probe" or not plan["recorded"])
         if failure and not window:
@@ -358,7 +372,15 @@ def assess(plan, rows, stable):
         expected_targets = int(plan.get("targetOccurrences", 1) or 1)
         if len(first) != expected_targets:
             return "inconclusive", f"{arm}: request trigger count mismatch for {endpoint} at step {index + 1} (expected {expected_targets}, observed {len(first)})"
+        for step, observed in sorted(by_step.items()):
+            if step not in {index, index + 1} and observed:
+                return ("inconclusive",
+                        f"{arm}: target request count mismatch for {endpoint} at step {step + 1} "
+                        f"(expected 0, observed {len(observed)})")
         for event in first:
+            if event.get("background") or event.get("via") != "mock":
+                return ("inconclusive",
+                        f"{arm}: target endpoint treated as background ({endpoint} at step {index + 1})")
             if late:
                 if event.get("deliveredAtStep") != index + 2 or event.get("finishedAtStep") != index + 2:
                     return "inconclusive", "late delivery not verified"
@@ -369,7 +391,10 @@ def assess(plan, rows, stable):
                 return "inconclusive", f"{arm}: response timing not verified"
             elif failure and event["status"] != 500:
                 return "inconclusive", f"{arm}: expected HTTP 500"
-        events[arm] = [r for r in target if r["step"] == index + 1]
+        events[arm] = by_step.get(index + 1, [])
+        if any(r.get("background") or r.get("via") == "background-pending" for r in events[arm]):
+            return ("inconclusive",
+                    f"{arm}: target endpoint treated as background ({endpoint} at step {index + 2})")
         boundary = trace["checkpoints"][index + 1].get("guard")
         if boundary:
             if (arm != "probe" or boundary.get("kind") not in probes.OPERATION_GUARD_KINDS
@@ -379,7 +404,17 @@ def assess(plan, rows, stable):
                 return "inconclusive", f"{arm}: unverified guard"
             guard = boundary.get("code") or boundary["kind"]
             continue
-        if plan["recorded"] and plan["relation"] != "next":
+        if "followupOccurrences" in plan:
+            expected_followup = int(plan.get("followupOccurrences") or 0)
+            if not plan["recorded"] and arm == "control":
+                expected_followup = 0
+            if len(events[arm]) != expected_followup:
+                return ("inconclusive",
+                        f"{arm}: target request count mismatch for {endpoint} at step {index + 2} "
+                        f"(expected {expected_followup}, observed {len(events[arm])})")
+            if plan["recorded"] and any(r.get("finishedAtStep") != index + 1 for r in events[arm]):
+                return "inconclusive", f"{arm}: second response not observed"
+        elif plan["recorded"] and plan["relation"] != "next":
             if len(events[arm]) != 1 or events[arm][0].get("finishedAtStep") != index + 1:
                 return "inconclusive", f"{arm}: second response not observed"
     if plan["relation"] in ("query", "dialog", "interrupt", "model"):

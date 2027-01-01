@@ -499,14 +499,16 @@ class Pipeline:
         from scripts import proposal_audit
         primary = read_json(self.cand_llm) if self.cand_llm.exists() else {}
         report_path = self.runs / "llm" / "report.json"
-        if any(primary.values()):
+        primary_rendered = any(primary.values())
+        if primary_rendered:
             if self.args.force or not report_path.exists():
                 self.explore("render-proposals", "llm", self.cand_llm)
-        elif not self.cand_supp.exists():
-            return "no proposals to render"
 
         report_paths = [report_path] if report_path.exists() else []
         ledger = proposal_audit.audit_many(self.targets, [self.cand_llm], [self.skipped], report_paths)
+        # Keep the first-round audit available while a supplement handoff waits
+        # for an LLM agent; the final ledger below merges both rounds.
+        write_json(self.out / "4-propose" / "proposal-ledger.json", ledger)
         budget = int(getattr(self.args, "propose_supplement_budget", 0) or 0)
         remaining: dict[str, list[str]] = {}
         low_pages = set()
@@ -523,6 +525,7 @@ class Pipeline:
                            if budget and low_pages else {})
 
         supplement_meta = None
+        supplement_rendered = False
         if allowed_targets and not getattr(self.args, "skip_llm", False):
             if not self.cand_supp.exists():
                 self.prompt_supp.write_text(self.supplement_prompt(allowed_targets, ledger["targets"]), encoding="utf-8")
@@ -546,12 +549,15 @@ class Pipeline:
                 if self.args.force or not supp_report.exists():
                     filtered_path = self.out / "4-propose" / "supplement-filtered.json"
                     self.explore("render-proposals", "llm-supplement", filtered_path)
+                supplement_rendered = True
                 report_paths = [path for path in (report_path, supp_report) if path.exists()]
 
         ledger = proposal_audit.audit_many(
             self.targets, [self.cand_llm, self.out / "4-propose" / "supplement-filtered.json"],
             [self.skipped, self.skipped_supp], report_paths)
         write_json(self.out / "4-propose" / "proposal-ledger.json", ledger)
+        if not primary_rendered and not supplement_rendered:
+            return "no proposals to render"
         cands = [x for path in report_paths for p in read_json(path) for x in p["candidates"]]
         reached = sum(1 for x in cands if x.get("targetReached"))
         m = ledger["metrics"]
