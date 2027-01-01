@@ -132,9 +132,11 @@ function main() {
         if (kind) {
           const id = nextId();
           let marked = mark(node, id);
-          // A dialog or drawer component does not always hand the mark on to an element of the page (it renders elsewhere,
-          // or has several root elements). Its content does reach the page: the elements directly inside it carry the mark too.
-          if (kind === 'overlay' && /[A-Z-]/.test(node.tag)) for (const ch of node.children || []) marked += mark(ch, id);
+          // Component libraries and wrapper components do not always forward attributes to the element they render
+          // (el-scrollbar and el-table-column are common examples), or they render the content elsewhere. The children
+          // only exist when this branch is active, so carrying the same id on their first real DOM node is a safe
+          // fallback that still disappears with the branch itself.
+          if (kind && /[A-Z-]/.test(node.tag) && !NO_DOM.has(tag)) for (const ch of node.children || []) marked += mark(ch, id);
           const unit = { id, kind, file, line: node.loc.start.line, endLine: node.loc.end.line, tag: node.tag, condition: condition.replace(/\s+/g, ' ').slice(0, 200), text: staticText(node), parent: ctx.parent, perRow: ctx.perRow, observable: marked ? 'marker' : 'none' };
           const tp = /popconfirm|popover|tooltip/.test(tag) ? titlePattern(node) : null;
           if (tp) { unit.pattern = tp; unit.observable = 'text'; }

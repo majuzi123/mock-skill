@@ -280,8 +280,10 @@ function probeEntry({ label, handler }) {
 
 // Check the clock when a browser slot becomes available. A control and its
 // delayed response variant share one decision, even with a single worker.
-function groupBudget(seconds, now = () => performance.now()) {
-  const end = now() + seconds * 1000;
+// Reserve the longest possible browser open so a group admitted near the soft
+// deadline cannot carry the whole invocation past the parent's hard deadline.
+function groupBudget(seconds, now = () => performance.now(), reserveMs = 0) {
+  const end = now() + Math.max(0, seconds * 1000 - reserveMs);
   const started = new Set();
   return (route, group) => {
     if (!seconds) return true;
@@ -294,4 +296,20 @@ function groupBudget(seconds, now = () => performance.now()) {
   };
 }
 
-module.exports = { queue, network, observe, settlePage, retryWatch, assetCache, probeEntry, groupBudget, virtualClock, advance, settleVirtual };
+// A shared control can appear far before some of its probes. Move every
+// member of a budget group together so the reserved hang window covers all
+// arms, not only the first one that happened to grab a browser slot.
+function groupOrder(items, keyOf) {
+  const first = new Map();
+  items.forEach((item, index) => {
+    const key = keyOf(item);
+    if (key !== undefined && key !== null && !first.has(key)) first.set(key, index);
+  });
+  return items.map((_, index) => index).sort((a, b) => {
+    const ka = keyOf(items[a]), kb = keyOf(items[b]);
+    const fa = first.has(ka) ? first.get(ka) : a, fb = first.has(kb) ? first.get(kb) : b;
+    return fa - fb || a - b;
+  });
+}
+
+module.exports = { queue, network, observe, settlePage, retryWatch, assetCache, probeEntry, groupBudget, groupOrder, virtualClock, advance, settleVirtual };

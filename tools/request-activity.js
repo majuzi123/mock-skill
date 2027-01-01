@@ -9,11 +9,13 @@ function counter(now = () => performance.now()) {
       last = now();
       if (++count === 1) first = last;
     },
-    // Only bypass the network idle barrier while a sustained burst continues.
+    // Only bypass the network idle barrier while a sustained burst continues. A quarter
+    // second is enough to separate a retry loop from a short startup fan-out while still
+    // letting the repeated-error probe stop the loop before it reaches its own cap.
     // Still advance the page clock and inspect the final rendered state.
     busy(baselineCount) {
       return baselineCount > 0 && count >= Math.max(32, 8 * baselineCount)
-        && last - first >= 500 && now() - last < 150;
+        && last - first >= 250 && now() - last < 150;
     },
     read() {
       return { count, spanMs: count ? Math.round(last - first) : 0 };
@@ -69,7 +71,7 @@ module.exports.loadingTracker = loadingTracker;
 // them. Sample only during a sustained request burst, never on a quiet page.
 // Keep the actual error text out of the performance record.
 function repeatedProbe(page, active, read, detect, vt, now = () => performance.now()) {
-  let before, first, deadline;
+  let before, first, deadline, atBurst;
   return async () => {
     if (vt.probedRepeatedError || !active()) return false;
     if (first === undefined) {
@@ -82,7 +84,8 @@ function repeatedProbe(page, active, read, detect, vt, now = () => performance.n
         return false;
       }
       vt.now += 1000;
-      first = read().count;
+      atBurst = read();
+      first = atBurst.count;
       deadline = now() + 5000;
       await page.waitForTimeout(500);
     }
@@ -94,6 +97,7 @@ function repeatedProbe(page, active, read, detect, vt, now = () => performance.n
     }
     if (!active() || read().count - first < 8) return false;
     vt.probedRepeatedError = true;
+    vt.repeatedBurstSnapshot = atBurst;
     return true;
   };
 }

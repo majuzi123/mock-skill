@@ -41,7 +41,7 @@ def test_odd_budget_and_unavailable_control_never_run_half_a_pair():
 def test_deadline_keeps_started_pairs_but_no_new_groups(skill_root):
     subprocess.run(["node", "-e", """
       const assert = require("node:assert/strict");
-      const {groupBudget} = require("./tools/render-control");
+      const {groupBudget, groupOrder} = require("./tools/render-control");
       let t = 100;
       const admit = groupBudget(1, () => t);
       assert(admit("/a", "pair"));
@@ -51,6 +51,26 @@ def test_deadline_keeps_started_pairs_but_no_new_groups(skill_root):
       assert(!admit("/b", "pair"));
       assert(!admit("/b"));
       assert(groupBudget(undefined)("/b", "pair"));
+      let r = 100;
+      const reserved = groupBudget(1, () => r, 600);
+      assert(reserved("/a", "started"));
+      r = 500;
+      assert(reserved("/a", "started"));
+      assert(!reserved("/a", "late"));
+      assert.deepEqual(groupOrder(["a1", "b1", "a2", "b2"], s => s[0]), [0, 2, 1, 3]);
+    """], cwd=skill_root, check=True)
+
+
+def test_freeze_has_a_host_side_timeout_even_with_a_paused_page_clock(skill_root):
+    subprocess.run(["node", "-e", """
+      const assert = require("node:assert/strict");
+      const {serialize} = require("./tools/freeze");
+      (async () => {
+        const page = {evaluate: () => new Promise(() => {})};
+        const started = Date.now();
+        await assert.rejects(serialize(page, {timeoutMs: 30}), /freeze serialize timed out/);
+        assert(Date.now() - started < 1000);
+      })().catch((error) => { console.error(error); process.exit(1); });
     """], cwd=skill_root, check=True)
 
 

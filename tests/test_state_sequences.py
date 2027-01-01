@@ -198,6 +198,38 @@ def test_multiple_failures_require_serial_identity_and_quiet_window():
     assert assess(plan, rows, True)[0] == "inconclusive"
 
 
+def test_incomplete_action_reports_missing_background_request_and_plan_precondition():
+    from scripts.state_sequences import inconclusive_category
+
+    plan = dict(control="a", probe="b", path=["e1", "e2"], mode="late",
+                relation="next", recorded=True, endpoint=READ)
+    pending = dict(key="GET /api/options", step=0, via="background-pending",
+                   status="pending", background=True)
+    failed = dict(
+        trace=dict(requests=[pending], checkpoints=[{}], blocked=[], unused=[]),
+        actionErrors=["selector hidden"],
+        actionFailures=[dict(code="selector-hidden", category="action-failure",
+                             detail="selector matched 1 hidden elements: #confirm", step=1)],
+    )
+    status, reason = assess(plan, {"transition:a": failed, "transition:b": failed}, True)
+    assert status == "inconclusive"
+    assert reason == ("control: background request has no recorded response: GET /api/options "
+                      "at step 1; target control was not reached")
+    assert inconclusive_category(reason) == "background_or_target_not_recorded"
+
+    dialog = dict(plan, relation="dialog", path=["e1", "x1", "e1"])
+    missing_field = dict(
+        trace=dict(requests=[], checkpoints=[{}], blocked=[], unused=[]),
+        actionErrors=["missing dialog text field"],
+        actionFailures=[dict(code="operation-restricted", category="action-failure",
+                             detail="Error: missing dialog text field", step=1)],
+    )
+    status, reason = assess(dialog, {"transition:a": missing_field, "transition:b": missing_field}, True)
+    assert status == "inconclusive"
+    assert reason == "control: plan precondition unavailable: [operation-restricted] Error: missing dialog text field at step 2"
+    assert inconclusive_category(reason) == "plan_precondition"
+
+
 def test_time_budget_preserves_control_and_reports_early_timeout(tmp_path, monkeypatch):
     archive(tmp_path)
     out = tmp_path / "bounded"

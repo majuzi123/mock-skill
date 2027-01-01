@@ -20,7 +20,7 @@ const fs = require('fs');
 const HANG_MS = Number(process.env.EXPLORE_HANG_MS) || 150000; // hard limit for one page open
 const SELF_WATCH_MS = 7000; // how long the normal page is watched for content that changes on its own (looked at every half second)
 const path = require('path');
-const { queue, network, observe, settlePage, retryWatch, assetCache, groupBudget, virtualClock, advance, settleVirtual } = require('./render-control');
+const { queue, network, observe, settlePage, retryWatch, assetCache, groupBudget, groupOrder, virtualClock, advance, settleVirtual } = require('./render-control');
 const v8 = require('node:v8');
 const { createHash } = require('node:crypto');
 const { replay, targetState } = require('./function-runtime');
@@ -120,12 +120,23 @@ function fingerprintInPage(volatile) {
     const t = isVolatile(el) && visible(el) ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '';
     if (t) text = text.replace(t, '').replace(/\s+/g, ' ').trim();
   }
-  // 内容清单的标记：哪些打了 data-u 的内容现在是用户看得见的
+  // 内容清单的标记：哪些打了 data-u 的内容现在是用户看得见的。
+  // display: contents 的元素自己不生成布局盒，但子元素就在屏幕上，不能因此判为隐藏。
+  const renderedUnit = (el) => {
+    if (!visible(el)) return false;
+    const r = el.getBoundingClientRect();
+    const shownBox = r.width > 0 && r.height > 0 && (el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
+    if (shownBox) return true;
+    if (getComputedStyle(el).display !== 'contents') return false;
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) if (hiddenTree(p)) return false;
+    return Boolean(el.textContent.trim()) || [...el.querySelectorAll('*')].some((child) => {
+      const box = child.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && (child.checkVisibility ? child.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
+    });
+  };
   const seen = new Set();
   for (const el of document.querySelectorAll('[data-u]')) {
-    const r = el.getBoundingClientRect();
-    const ok = r.width > 0 && r.height > 0 && (el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true);
-    if (ok) for (const id of el.getAttribute('data-u').split(' ')) seen.add(id);
+    if (renderedUnit(el)) for (const id of el.getAttribute('data-u').split(' ')) seen.add(id);
   }
   // 浮层里的文字（提示、通知、确认框）单独取全，用来对上脚本里弹出的提示
   const overlayText = [...document.querySelectorAll('.el-message, .el-notification, .el-message-box, .el-popconfirm, .el-popper, .el-popover, .el-tooltip__popper')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (e.checkVisibility ? e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) : true); }).map((e) => e.innerText).join(' ');
@@ -247,9 +258,13 @@ function pageKey(url) {
 
 async function main() {
   const opt = args();
+  const freezeTimeoutMs = Math.max(1, Number(opt['freeze-timeout-ms']) || Number(process.env.EXPLORE_FREEZE_MS) || 5000);
   if (opt['risk-stop'] || opt['light-explore']) opt['request-activity'] = true;
   const profile = opt['profile-render'] ? require('./render-profile').profiler() : null;
-  const admit = groupBudget(Number(opt['depth-seconds']));
+  // The surrounding pipeline has a hard 600s watchdog. Leave one maximum
+  // browser-open window after the soft cutoff so the last admitted group can
+  // finish and be summarized instead of being killed mid-replay.
+  const admit = groupBudget(Number(opt['depth-seconds']), undefined, HANG_MS);
   const expired = {};
   const cfg = JSON.parse(fs.readFileSync(opt.config, 'utf8'));
   const outDir = path.resolve(opt.out || 'explore-out');
@@ -323,15 +338,57 @@ async function main() {
   if (!active.length) return save([]);
   // 内容清单（content-inventory.js 的产出）：有它时，每次渲染都记录哪些内容显示出来了
   const inventory = opt.inventory ? JSON.parse(fs.readFileSync(opt.inventory, 'utf8')).units : [];
+  const normalizeComponent = (value) => String(value || '').replace(/[-_]/g, '').toLowerCase();
+  const fileStem = (file) => {
+    const name = path.basename(file, '.vue');
+    return normalizeComponent(name === 'index' ? path.basename(path.dirname(file)) : name);
+  };
+  // A self-closing wrapper such as <UserImportDialog data-u="u629"> has no child in the parent where the mark can be
+  // mirrored. If the wrapper's component file is unique and one of that component's own marked units is visible, that
+  // unit is concrete DOM evidence that the wrapper was mounted. This does not trust target claims or candidate text.
+  const inventoryByStem = new Map();
+  for (const unit of inventory) {
+    if (!unit.file || !unit.file.endsWith('.vue')) continue;
+    const stem = fileStem(unit.file);
+    if (!inventoryByStem.has(stem)) inventoryByStem.set(stem, new Map());
+    const files = inventoryByStem.get(stem);
+    if (!files.has(unit.file)) files.set(unit.file, new Set());
+    files.get(unit.file).add(unit.id);
+  }
+  const componentWitnesses = new Map();
+  for (const target of inventory) {
+    if (target.observable !== 'marker' || !target.tag || !/[A-Z-]/.test(target.tag)) continue;
+    const files = inventoryByStem.get(normalizeComponent(target.tag));
+    if (!files || files.size !== 1) continue;
+    const [file, ids] = [...files.entries()][0];
+    const witnesses = new Set([...ids].filter((id) => id !== target.id));
+    if (witnesses.size) componentWitnesses.set(target.id, { file, witnesses });
+  }
   // 靠文字认出来的内容：脚本里弹出的提示，以及被组件库挪走的气泡（标记带不过去）
   const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const messageUnits = inventory.filter((u) => u.observable === 'text' && (u.text || u.pattern)).map((u) => ({ id: u.id, re: new RegExp((u.pattern && u.pattern.length ? u.pattern : [u.text]).map(esc).join('[\\s\\S]{0,60}?')) }));
-  const unitsOf = (fp) => {
+  const visibilityOf = (fp) => {
     const out = new Set(fp.units || []);
+    const evidence = {};
+    for (const id of out) evidence[id] = { via: 'marker' };
     const hay = `${fp.overlayText || ''} ${(fp.toasts || []).join(' ')} ${(fp.toastsEver || []).join(' ')}`;
-    for (const u of messageUnits) if (u.re.test(hay)) out.add(u.id);
-    return [...out].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+    for (const u of messageUnits) if (u.re.test(hay)) { out.add(u.id); evidence[u.id] = { via: 'message-text' }; }
+    // Resolve wrappers after ordinary markers and messages; a loop also handles a wrapper around another wrapper.
+    for (let pass = 0; pass < 4; pass += 1) {
+      let changed = false;
+      for (const [id, item] of componentWitnesses) {
+        if (out.has(id)) continue;
+        const witness = [...item.witnesses].find((candidate) => out.has(candidate));
+        if (!witness) continue;
+        out.add(id);
+        evidence[id] = { via: 'component-child', witness, file: item.file };
+        changed = true;
+      }
+      if (!changed) break;
+    }
+    return { units: [...out].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))), evidence };
   };
+  const unitsOf = (fp) => visibilityOf(fp).units;
 
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || 'chrome', headless: true });
   const helper = await (await browser.newContext()).newPage();
@@ -631,6 +688,9 @@ async function main() {
           if (counts) counts.set(k, (counts.get(k) || 0) + 1);
           if (awaitingData && base.counts.has(k)) awaitingData = false;
           if (activity && k === mutate.key) activity.tick();
+          // Once a verified repeated-error burst is stopped, keep new requests pending so the
+          // page cannot keep hammering the endpoint while the evidence is captured.
+          if (vt?.repeatedBurstSnapshot && k === mutate.key) return;
           const seed = seeds.get(k);
           if (!seed && stubs[k] === undefined) replayComplete = false;
           if (!seed && failedReads.has(req.url()) && req.method() === 'GET') return r.abort('failed');
@@ -1115,12 +1175,18 @@ async function main() {
         const stepsPassed = lean && trace && !actionErrors.length && !errors.length &&
           !trace.unused.length && !trace.blocked.length && trace.checkpoints.length === scenario.steps.length &&
           trace.checkpoints.every((p) => p.checks.every((c) => c.ok));
+        // Step-evidence candidates already have per-step screenshots and a
+        // request trace. A static HTML copy is optional there, and freezing a
+        // failed page can wait on asset fetches with the virtual clock paused.
+        const skipLeanSnapshot = lean && shot && shot !== 'baseline';
+        const snapshotEligible = shot && png && !opt['no-freeze'] && !(sameAsBase && sameAsBase.same) && !twin;
         if (stepsPassed && !sameAsBase?.same && !twin) metrics.omittedSnapshots++;
+        else if (!stepsPassed && skipLeanSnapshot && snapshotEligible) metrics.omittedSnapshots++;
         timing?.phase('freeze');
-        if (!stepsPassed && shot && png && !opt['no-freeze'] && !(sameAsBase && sameAsBase.same) && !twin) {
+        if (!stepsPassed && !skipLeanSnapshot && snapshotEligible) {
           try {
             // 不走 normalize-snapshot：它把“div 里直接放 li”改写成 div>ul 时会丢掉外层 div 的属性，侧边栏之类的布局会错位
-            const html = inlineHtml(await serialize(page));
+            const html = inlineHtml(await serialize(page, { timeoutMs: freezeTimeoutMs }));
             fs.writeFileSync(path.join(dir, `${shot}.html`), html);
             frozen = { bytes: html.length, issues: snapshotIssues(html).slice(0, 8) };
             // 可选的自检：重新打开冻结的文件截图，和活页面的截图比相似度
@@ -1157,7 +1223,7 @@ async function main() {
         if (!early) await disposeReplay(box, !!seeds);
         const loadingMs = vt?.loading && checks?.busy && !base?.checks?.busy && networkIdle(20) ?
           vt.loading.duration() : 0;
-        const requestActivity = activity && { ...activity.read(), endedOnBurst: !!vt?.endedOnBurst, ...(vt?.repeatedErrorBurst ? {burstReason: "repeated-error-toast"} : {}), baselineCount: base?.counts?.get(mutate.key) ?? null };
+        const requestActivity = activity && { ...(vt?.repeatedBurstSnapshot || activity.read()), endedOnBurst: !!vt?.endedOnBurst, ...(vt?.repeatedErrorBurst ? {burstReason: "repeated-error-toast"} : {}), baselineCount: base?.counts?.get(mutate.key) ?? null };
         const recorded = recording?.fingerprint({ fp, png, errors, finalUrl });
         if (targetRequest && !applied) actionErrors.push('target request absent at action ' + targetRequest.step);
         const runtimeFailures = trace?.actionFailures || [];
@@ -1686,7 +1752,9 @@ async function main() {
       }
     }
     const pendingShots = new Set(timeoutPairs.values());
-    const initial = timeoutPairs.size || deferred.size
+    const budgetOrder = opt['depth-seconds'] && candidates.every(c => c.mutate?.scenario?.budgetGroup)
+      ? groupOrder(candidates, c => c.mutate.scenario.budgetGroup) : null;
+    const initial = budgetOrder ? budgetOrder.map(index => ({ index })) : timeoutPairs.size || deferred.size
       ? (ranked || candidates.map((_,index)=>({index}))).filter(x => !deferred.has(x.index) && !pendingShots.has(x.index))
       : ranked;
     const skippedByRisk = [];
@@ -1823,10 +1891,12 @@ async function main() {
       }
       else { states.push({ id: shot, checks: run.checks, problems: run.hung ? [{ check: 'unresponsive', level: 'high', detail: run.stalled ? '页面连续两次未能在 5 秒内响应脚本探测，已提前停止本次观察。' : `the page stopped responding (no answer within ${HANG_MS / 1000} s): probably an endless loop or endless redirect` }] : newProblems(base.checks, run.checks, base.errors, run.errors, failsARequest(cand)), frozen: run.frozen, fp: run.fp, png: run.png, vsBaseline, from: [cand.id], actionErrors: run.actionErrors, diff: diffSize(base.fp.lines, run.fp.lines), finalUrl: run.finalUrl, errors: run.errors }); outcome = `new:${shot}`; }
       const targetIds = cand.target ? String(cand.target).split(/\s+/) : [];
-      const visibleNow = new Set(unitsOf(run.fp));
+      const visible = visibilityOf(run.fp);
+      const visibleNow = new Set(visible.units);
       const targetVisible = targetIds.filter((t) => visibleNow.has(t));
       const targetReached = targetIds.length ? targetVisible.some((t) => !baseUnits.has(t)) : null;
-      results.push({ id: cand.id, ...(cand.mergedIds ? { mergedIds: cand.mergedIds } : {}), ...(run.firstControlWaitMs ? { firstControlWaitMs:run.firstControlWaitMs } : {}), ...(run.messageWaitMs ? { messageWaitMs:run.messageWaitMs } : {}), ...(run.loadingMs >= 1500 ? { loadingAfterResponseMs: run.loadingMs } : {}), ...(run.followup ? { followup:run.followup } : {}), controlId: run.commitEvidence || run.followup ? cand.controlId : undefined, requestActivity: run.requestActivity, commitEvidence: run.commitEvidence, trace: run.trace, actionRequests: run.actionRequests, actionFailures: run.actionFailures, source: cand.source, kind: cand.kind, addedFields: cand.addedFields, key: cand.mutate.key || null, mutation: cand.mutate.kind === 'status' ? `http${cand.mutate.status}` : cand.mutate.afterLimit ? 'timeout' : cand.mutate.kind, ...(cand.mutate.afterLimit ? { timedOutAfter: run.timedOut || null } : {}), hasActions: !!(cand.mutate.actions && cand.mutate.actions.length), ...(run.mocked && run.mocked.length ? { mockedWrites: run.mocked } : {}), ...(run.skippedActions && run.skippedActions.length ? { skippedActions: run.skippedActions } : {}), ...(cand.fields ? { fields: cand.fields } : {}), ...(own.length ? { problems: own } : {}), branch: cand.branch || null, linked: cand.linked || [], outcome, actionErrors: run.actionErrors, target: cand.target || null, targetReached, targetVisible, targetAlreadyVisible: targetIds.some((t) => baseUnits.has(t)), expect: run.expectResult, units: unitsOf(run.fp).filter((u) => !baseUnits.has(u)), lost: [...baseUnits].filter((u) => !(run.fp.units || []).includes(u) && !messageUnits.some((m) => m.id === u)) });
+      const targetEvidence = Object.fromEntries(targetVisible.map((t) => [t, visible.evidence[t] || { via: 'marker' }]));
+      results.push({ id: cand.id, ...(cand.mergedIds ? { mergedIds: cand.mergedIds } : {}), ...(run.firstControlWaitMs ? { firstControlWaitMs:run.firstControlWaitMs } : {}), ...(run.messageWaitMs ? { messageWaitMs:run.messageWaitMs } : {}), ...(run.loadingMs >= 1500 ? { loadingAfterResponseMs: run.loadingMs } : {}), ...(run.followup ? { followup:run.followup } : {}), controlId: run.commitEvidence || run.followup ? cand.controlId : undefined, requestActivity: run.requestActivity, commitEvidence: run.commitEvidence, trace: run.trace, actionRequests: run.actionRequests, actionFailures: run.actionFailures, source: cand.source, kind: cand.kind, addedFields: cand.addedFields, key: cand.mutate.key || null, mutation: cand.mutate.kind === 'status' ? `http${cand.mutate.status}` : cand.mutate.afterLimit ? 'timeout' : cand.mutate.kind, ...(cand.mutate.afterLimit ? { timedOutAfter: run.timedOut || null } : {}), hasActions: !!(cand.mutate.actions && cand.mutate.actions.length), ...(run.mocked && run.mocked.length ? { mockedWrites: run.mocked } : {}), ...(run.skippedActions && run.skippedActions.length ? { skippedActions: run.skippedActions } : {}), ...(cand.fields ? { fields: cand.fields } : {}), ...(own.length ? { problems: own } : {}), branch: cand.branch || null, linked: cand.linked || [], outcome, actionErrors: run.actionErrors, target: cand.target || null, targetReached, targetVisible, ...(Object.keys(targetEvidence).length ? { targetEvidence } : {}), targetAlreadyVisible: targetIds.some((t) => baseUnits.has(t)), expect: run.expectResult, units: visible.units.filter((u) => !baseUnits.has(u)), lost: [...baseUnits].filter((u) => !visibleNow.has(u)) });
     }
     profile?.merge(route, mergeStart);
     for (const c of screenedOut) results.push({ id: c.id, source: c.source, kind: c.kind, key: c.mutate.key, mutation: 'body', hasActions: false, branch: null, linked: [], outcome: 'screened', shown: seenOnPage.get(c.id), coveredBy: cleared.get(c.id), reason: seenOnPage.get(c.id) ? 'the changed value is on the page and the page shows no problem with it' : 'changed where it belongs, the page is the same as the normal page and shows no problem', actionErrors: [], target: null, targetReached: null, expect: null, units: [], lost: [] });

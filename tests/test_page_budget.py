@@ -42,3 +42,20 @@ def test_verify_marks_without_touching_source(skill_root,tmp_path):
     vue.write_bytes(old[0].replace(b'data-uxb="b1"',b'data-uxb="b7"'))
     assert subprocess.run(cmd+['--verify-marked']).returncode != 0
     assert b'data-uxb="b7"' in vue.read_bytes()
+
+
+def test_component_branch_marker_is_mirrored_on_child_dom(skill_root, tmp_path):
+    import subprocess
+    root = tmp_path / "project"
+    src = root / "src"
+    src.mkdir(parents=True)
+    vue = src / "Pagination.vue"
+    vue.write_text(
+        '<template><el-scrollbar v-if="!compact"><div class="pagination">content</div></el-scrollbar></template>',
+        encoding="utf-8",
+    )
+    cmd = ["node", skill_root / "tools/content-inventory.js", "--root", root, "--out", tmp_path / "inventory.json"]
+    subprocess.run(cmd + ["--apply"], check=True)
+    marked = vue.read_text(encoding="utf-8")
+    assert '<el-scrollbar data-u="u1" v-if="!compact">' in marked
+    assert '<div data-u="u1" class="pagination">' in marked

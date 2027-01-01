@@ -3,8 +3,12 @@
 // 把浏览器里当前的页面冻结成一个自包含的静态 HTML：样式内联、图片转成 data URL、
 // 表单里填的值写回属性、去掉脚本。render-scene.js（S6）和 explore.js 共用。
 
-async function serialize(page) {
-  return page.evaluate(async () => {
+const DEFAULT_TIMEOUT_MS = 15000;
+
+async function serialize(page, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = DEFAULT_TIMEOUT_MS;
+  let timer;
+  const work = page.evaluate(async () => {
     const toData = async (url) => {
       try {
         const response = await fetch(url);
@@ -80,6 +84,16 @@ async function serialize(page) {
     const doctype = document.doctype ? `<!DOCTYPE ${document.doctype.name}>` : '';
     return { html, sheets, images, doctype };
   });
+  // The page may be running with a paused virtual clock. A timeout inside the
+  // page then never fires, so the host must bound the whole snapshot operation.
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`freeze serialize timed out after ${timeoutMs} ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function snapshotIssues(html) {

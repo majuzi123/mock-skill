@@ -54,6 +54,32 @@ console.log(JSON.stringify({ assigned: [...e.assigned].sort(), passed: [...e.pas
     return json.loads(proc.stdout)
 
 
+def test_origin_includes_template_v_model_as_an_assignment(tmp_path: Path) -> None:
+    write(tmp_path, {"src/views/a.vue": """<template>
+  <el-checkbox
+    v-model="showReviewer"
+    @change="refresh"
+  >
+    reviewer
+  </el-checkbox>
+  <el-table-column v-if="showReviewer" label="Reviewer" />
+</template>
+<script>
+export default { data() { return { showReviewer: false } } }
+</script>
+"""})
+    script = """
+const { originOf } = require('./origin');
+console.log(JSON.stringify(originOf(process.argv[1], 'src/views/a.vue', ['showReviewer'], { vueFiles: [] })));
+"""
+    proc = subprocess.run(["node", "-e", script, str(tmp_path)], env=ENV, cwd=str(TOOLS), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    origin = json.loads(proc.stdout)
+    binding = next(item for item in origin if "v-model" in item["why"])
+    assert 'v-model="showReviewer"' in binding["code"]
+    assert "reviewer" in binding["code"]
+
+
 def predicted(root: Path, file: str, units: list[dict]) -> dict[int, list[str]]:
     """Blocks that block-graph.js predicts for each button of `file`, keyed by the line of the button."""
     script = """
