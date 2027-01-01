@@ -1,0 +1,375 @@
+\documentclass[sigconf,screen,review,anonymous]{acmart}
+
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{microtype}
+\usepackage{balance}
+
+\setlength{\emergencystretch}{3em}
+
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\acmConference[FSE '27]{Companion Proceedings of the 35th ACM Symposium on the Foundations of Software Engineering}{July 12--16, 2027}{Shenzhen, China}
+\acmBooktitle{Companion Proceedings of the 35th ACM Symposium on the Foundations of Software Engineering (FSE '27), July 12--16, 2027, Shenzhen, China}
+
+\title{From Code to Reviewable States: A Replay-Based Pipeline for Vue Interaction Review}
+
+\author{Anonymous Author(s)}
+\affiliation{%
+  \institution{Anonymous Institution}
+  \country{}
+}
+\email{anonymous@example.com}
+
+\begin{document}
+
+\begin{abstract}
+Interaction defects in web applications appear in particular UI states: a list is empty, a request is pending or rejected, a field is absent or unexpectedly large, or a user opens an overlay through a sequence of clicks. Existing static, crawler-based, visual, and LLM-based approaches each provide part of the picture, but teams still spend substantial time reconstructing a state before they can discuss whether an observation is a product defect. We present a replay-based pipeline for constructing and reviewing UI states in Vue single-file-component applications. It records baseline API responses from the running frontend, inventories conditional template blocks with the Vue compiler and temporarily adds stable review markers, links response fields to template locations through JavaScript AST analysis and the TypeScript/Vue language service, and builds a click dependency graph from handlers, component props, events, and display conditions. The pipeline then renders the real frontend while changing one response or performing one action path at a time. It covers four endpoint situations, four field-shape changes, and hierarchical click paths; merges states with identical DOM structure, text, and pixels; and freezes each distinct state as a screenshot and a self-contained HTML file. Program checks cover six single-page rules and five cross-state relations. LLM assistance is bounded to proposing ways to reveal content that the generic checklist did not reach and to applying twenty UX rules to selected frozen states with their causal context. Every finding is subsequently verified manually against source code and a running page.
+
+We evaluate the pipeline on seven open-source Vue administrative applications using Vue 2 or Vue 3, JavaScript or TypeScript, and Element UI, Element Plus, or Ant Design Vue. On 27 pages, the pipeline constructs 870 distinct states in 174 minutes of aggregate run time and produces 245 candidate findings. Manual verification finds 173 valid findings (70.6\%), 12 inaccurate descriptions of real issues, and 60 false positives. LLM walkthroughs have the highest candidate precision (74/79, 93.7\%), while relation checks have the lowest (41/89, 46.1\%). Of the 72 invalid candidates, 47 are caused by missing a short-lived error message during capture. The evaluation shows that replay, causal provenance, and frozen artifacts can make interaction review substantially more inspectable, while temporal observations, semantic rule scope, and human confirmation remain critical boundaries.
+\end{abstract}
+
+\ccsdesc[500]{Software and its engineering~Software testing and debugging}
+\ccsdesc[300]{Human-centered computing~Empirical studies in HCI}
+
+\keywords{web testing, interaction review, UI states, Vue, replay, LLM-assisted inspection}
+
+\maketitle
+
+\section{Introduction}
+
+Web applications fail in states, not only in pages. A product table may render correctly for ordinary data but become unusable when the request is pending, when the server rejects it, when an account lacks permission, when a field is null, when text is unusually long, or when a workflow opens a dialog after several interactions. These are interaction defects: the page exists, but the user cannot understand, complete, or recover from the interaction.
+
+The expensive part of industrial review is often not opening a browser. It is producing a state that another engineer can inspect and trust. A reviewer reports that a failure page becomes blank. A developer needs to know which request failed, what the recorded response was, what changed, which button was clicked, whether the blank page was actually a login or 404 route, and whether the same behavior appears on the live application. Without that causal record, the team repeats setup work and debates whether the observation is a product defect, an invalid fixture, or an environment artifact.
+
+Existing practice addresses pieces of this problem. Static inventories find template conditions, routes, fields, and handlers but do not execute them. State-based crawlers and model-inference tools reach interactions that a depth-first click does not, yet a run depends on the current backend, account, data, and model behavior. Request interception can render controlled boundary states, but a screenshot does not identify which modification produced the state or whether the page consumed the intended data. Visual regression detects differences, not whether the observed behavior is acceptable. Task-oriented LLM agents can follow goals, but their traces are difficult to replay and can hide missing application state.
+
+In this paper, we treat a \emph{constructed UI state} as the review unit. A state records the route, baseline recorded responses, a single response mutation or action path, the resulting visible structure and text, a screenshot, visible source-inventoried content blocks, and a frozen HTML artifact. This representation is narrower and more practical than proving backend reachability or validating a response contract. It lets a reviewer ask three concrete questions: how was the state produced, what did the real frontend show, and which observed problem survives manual reproduction?
+
+We report a pipeline that has been implemented for Vue single-file-component (SFC) applications and exercised end to end on seven open-source administrative dashboards. The implementation starts from the running frontend and its source repository. It uses the Vue SFC compiler for inventory, Babel and TypeScript/Vue language services for source connections, Playwright request replay for state construction, DOM/text/pixel fingerprints for state identity, a small deterministic rule set for page and relation checks, and LLM agents in two bounded roles: filling uncovered content blocks and reviewing selected frozen states. Manual verification is outside the automated pipeline and is reported as part of the study.
+
+The paper makes five contributions:
+\begin{itemize}[leftmargin=1.2em,topsep=2pt,itemsep=1pt]
+  \item It formulates a reviewable state as a replayable cause plus a normalized browser observation and frozen artifacts, without claiming that a mutated response is backend-valid.
+  \item It presents a source-grounded construction pipeline for Vue applications, including reversible content-block instrumentation, field-to-template linking, and a component-aware click dependency graph.
+  \item It combines deterministic boundary checks, implementation-aware single-variable state construction, and two bounded LLM roles with clear handoff artifacts.
+  \item It reports a seven-project evaluation with 27 pages, 870 distinct states, 245 candidate findings, and manual verification of every candidate.
+  \item It analyzes where the approach fails: transient messages missed during capture, coarse semantic rules, non-realistic mutations, framework assumptions, and the cost of manual confirmation.
+\end{itemize}
+
+\section{Industrial Problem and Requirements}
+
+\subsection{Why Existing Outputs Are Hard to Review}
+
+Consider a list response containing \texttt{data}, \texttt{total}, and \texttt{status}. A normal response renders a populated table. An empty list should communicate that there is no data. A rejected request should communicate failure. A pending request may need progress feedback. A null nested object may expose either a recoverable empty state or an uncaught JavaScript exception. If a reviewer supplies only a screenshot, the developer cannot tell whether the empty table was produced by an empty backend response, by a failed request that cleared the local array, or by a global page that redirected to a 404 route after the initial request failed.
+
+Static inventories help locate these surfaces. A conditional block, a dialog, and a template text expression are visible in source code, and a response field can often be traced to a template location. Static facts alone, however, do not create a stable browser state. Framework stores, composables, props, events, refs, component libraries, and runtime data transformations interrupt simple name matching. A field can be read inside a table-column template that has no element of its own. A dialog can be rendered elsewhere by its component library. A button's handler can call another function, open a confirmation box, select a row, or wait for a write request before showing the target block.
+
+Dynamic exploration has the opposite limitation. A crawler or agent reaches a state, but the path depends on the current backend, generated identifiers, delays, and model decisions. Repeating the run may produce a different state set. Reaching a screen is also not the same as attaching a stable cause to it. Replay-based testing improves repeatability, but a mock response may encode a shape that the real backend never returns. The pipeline therefore must communicate both what was controlled and what remains an assumption.
+
+\subsection{Requirements}
+
+The industrial setting suggests five requirements for a practical pipeline:
+\begin{description}[leftmargin=0.6em,style=nextline,topsep=2pt,itemsep=2pt]
+  \item[R1: Source-grounded surfaces.] Conditional UI content and clickable controls should be anchored to source locations and stable identifiers so that review coverage can be discussed without relying only on visible screenshots.
+  \item[R2: Controlled causes.] Every constructed state should identify the recorded response, the one change or action sequence that produced it, and any source-derived conditions needed to reach it.
+  \item[R3: Real rendering and stable artifacts.] Construction should use the application's own frontend and browser runtime, and every distinct state should leave inspectable artifacts that do not require the backend to reopen.
+  \item[R4: Causal review context.] Automated checks and LLM reviewers should receive what changed and which blocks appeared or disappeared, rather than judging an isolated image with no state origin.
+  \item[R5: Bounded automation.] Deterministic mechanisms should handle replay, comparison, and measurable checks; LLM assistance should be restricted to tasks that benefit from code or screenshot interpretation; a human should remain responsible for confirming product findings.
+\end{description}
+
+These requirements deliberately exclude universal state-space coverage, contract verification, and fully autonomous issue creation. Those goals demand backend specifications, exhaustive reachability analysis, or stronger semantic models than the current implementation provides.
+
+\section{State-Construction and Review Pipeline}
+
+\subsection{Review Unit and Execution Order}
+
+For a page route $r$, the pipeline records the baseline API responses $\omega$ observed in a normal browser run. A constructed state has the form
+\begin{equation}
+  S = \langle r, \omega, c, A, O, B, F \rangle ,
+\end{equation}
+where $c$ is one response change (or no change), $A$ is an action sequence, $O$ is the normalized observation consisting of visible DOM structure, full page text, and a full-page screenshot, $B$ is the set of source-inventoried content blocks visible in the state, and $F$ is the frozen HTML and PNG pair. The \emph{cause} of the state is the pair $(c,A)$. A state is reviewable because the cause can be replayed and the observation can be inspected without the original backend. It is not a claim that $(c,A)$ is reachable in production.
+
+Figure~\ref{fig:pipeline} shows the implemented sequence. The numbered steps follow the labels used by the implementation. Rendering occurs twice, at steps 5a and 5b, because the first pass establishes which source-inventoried blocks remain unseen and the LLM proposal step, numbered 4, consumes that residual set. Program steps include recording, inventory, linking, checklist generation, rendering, checks, and summary. LLM steps are proposal for unseen blocks and the twenty-rule walkthrough of selected states.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=3.0mm and 3.2mm,
+  prog/.style={draw, rounded corners=1.5pt, align=center, font=\scriptsize, inner sep=3pt, minimum height=8.2mm, text width=22.5mm, fill=blue!7},
+  llm/.style={draw, rounded corners=1.5pt, align=center, font=\scriptsize, inner sep=3pt, minimum height=8.2mm, text width=22.5mm, fill=orange!10},
+  arr/.style={-{Latex[length=2mm]}, thick},
+  lab/.style={font=\tiny, text=black!65, align=center}
+]
+\node[prog] (rec) {0 Record\\baseline responses};
+\node[prog, right=of rec] (inv) {1 Inventory\\blocks + markers};
+\node[prog, right=of inv] (links) {2 Links\\fields + click graph};
+\node[prog, right=of links] (list) {3 Checklist\\endpoints + shapes};
+
+\node[prog, below=9mm of rec] (r1) {5a Render\\fixed checklist};
+\node[llm, right=of r1] (prop) {4 LLM propose\\unseen blocks};
+\node[prog, right=of prop] (r2) {5b Render\\LLM proposals};
+
+\node[prog, below=9mm of r2] (checks) {6 Program checks\\6 page + 5 relation};
+\node[llm, right=of checks] (review) {7 LLM review\\20 rules + cause};
+\node[prog, right=of review] (sum) {Summary\\coverage + findings};
+
+\draw[arr] (rec) -- (inv);
+\draw[arr] (inv) -- (links);
+\draw[arr] (links) -- (list);
+\draw[arr] (list.south) -- ++(0,-4mm) -| (r1.north);
+\draw[arr] (r1) -- node[lab, above=1mm] {shown?} (prop);
+\draw[arr] (prop) -- (r2);
+\draw[arr] (r2.south) -- ++(0,-4mm) -| (checks.north);
+\draw[arr] (checks) -- (review);
+\draw[arr] (review) -- (sum);
+\end{tikzpicture}
+\caption{Implemented execution order. Blue stages are deterministic programs; orange stages use an LLM agent. The first render pass freezes states from a generic checklist. The LLM proposes only for content blocks still unseen; every proposal is then executed by the same browser renderer.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Recording and Source Inventory}
+
+\paragraph{Step 0: response recording.}
+The user supplies a project configuration containing the target source root, route-to-view mapping, base URL, and optional login steps. The pipeline first opens each page normally twice and records all browser-recognized API responses. The two normal renders are compared so that a page redirected by a failed login or an unstable initial load is detected. The recorded response bodies become the replay baseline. In all later runs, API requests are fulfilled from this baseline except for the single mutation specified by a candidate.
+
+\paragraph{Step 1: content-block inventory.}
+The inventory uses \path{@vue/compiler-sfc} \cite{vuecompiler} to parse every Vue SFC template. It identifies four kinds of source-anchored units: template branches using \texttt{v-if}, \texttt{v-else-if}, \texttt{v-else}, or \texttt{v-show}; dialog, drawer, modal, popconfirm, or popover components; tab panes; and hard-coded notification, message, or confirmation text found in scripts and related JavaScript or TypeScript files. Each unit records its file, line, display condition, static text, parent block, and whether it depends on a loop row.
+
+The implementation temporarily inserts \texttt{data-u} attributes on content blocks and \texttt{data-uxb} attributes on elements with click handlers. The attributes are inserted within the original line, preserving line numbers, and can be removed byte-for-byte by the restore command. A separate points pass records template expressions, bound attributes, loops, conditions, events, and labeled buttons. These markers are the bridge between source inventory and browser observations: the renderer records which \texttt{data-u} units are visible and can target buttons that have no reliable visible label.
+
+\subsection{Field Linking and Click Dependency Graph}
+
+\paragraph{Step 2: component and field links.}
+The component graph starts at each configured page and follows imports to discover the components it uses. Field linking combines syntax-tree analysis with the TypeScript compiler API and the Vue language tools \cite{babel,typescript,vuelang}. The JavaScript analysis tracks API helper calls, response assignments, destructuring, aliases, composables, wrappers, and assignments to component state. The language service resolves imports, declarations, members, props, and variables across Vue and TypeScript files. A link is accepted against recorded data only when the endpoint and field path occur in the baseline response. Links that cannot be established remain unlinked rather than being inferred by name alone.
+
+The click probe adds a runtime check for data effect. It replaces string fields in the first recorded row with unique sentinels and clicks candidate buttons one by one. If a sentinel appears only after a click, the pipeline records direct evidence that the field is exposed by that action. This probe does not prove that the field is semantically tied to the button in all cases, but it catches many links that static analysis misses and validates many links that it predicts.
+
+\paragraph{Block dependency graph.}
+Clicking every button independently misses controls that appear only inside a dialog or after a selection. The pipeline therefore builds a block dependency graph. Nodes include page content blocks and buttons. Template nesting yields certain containment edges. Handler analysis predicts trigger edges by following the click handler and its callees through the language service, tracking assignments to variables read by block conditions, props and models passed to child components, component events, refs to component-library overlays, and confirmation boxes.
+
+The static analysis extracts conditions around a handler's effect: a confirmation answer, a request result, a selected table row, a form-validation branch, or another component-state condition. Edges are classified as \emph{certain} when no condition remains, \emph{planned} when the pipeline can arrange all observed conditions, or \emph{open} when a condition must be handled later. The renderer executes the graph level by level. Level one clicks buttons visible on page load; later levels click buttons inside blocks revealed by the previous level, up to the configured depth. A predicted block that appears confirms the edge. A block that appears without prediction is added as a runtime-discovered edge. A predicted block that does not appear is carried forward as an open condition rather than discarded.
+
+The analysis is deliberately conservative about unreadable handlers. A callback passed as an argument, an event with a dynamic name, a plugin method, or a configuration-object action may be marked opaque. Opaque buttons are still clicked once in the browser because runtime observation is better than silently dropping the control. The graph is thus a construction plan, not a proof of control-flow reachability.
+
+\subsection{Rendering and State Identity}
+
+\paragraph{Step 3: fixed checklist.}
+For every recorded endpoint, the renderer includes four interface situations: a request that never returns, HTTP 500, HTTP 403, and an empty list. When an array is emptied, nearby numeric total or count fields are set to zero to avoid the obviously invalid combination of an empty list with a nonzero total. For recorded response bodies, a shape pass changes one value at a time: null for missing values, a long string without spaces for text, a very large number for numeric fields, and a 60-row array for list data. Shared endpoints such as current user and navigation data are changed once rather than on every page. The click graph adds its hierarchical action paths to the same execution queue.
+
+\paragraph{Step 5a: first render pass.}
+Each candidate is executed in a fresh browser context with the recorded storage state. The baseline fulfills all recorded API calls, and the candidate changes exactly one request or supplies a planned write response. The renderer waits for network activity to settle, performs the candidate's actions, and records a visible DOM-structure fingerprint, the full visible text, the full-page screenshot, visible content-block identifiers, page-check measurements, and any new uncaught script errors.
+
+State identity is intentionally stronger than a hash of a single screenshot. The baseline page is rendered twice, and pixels that differ between those two runs are treated as a dynamic region for that page. A new render is considered equal to an existing state only when the normalized DOM structure, full text, and screenshot pixels all agree. A render equal to the baseline is not counted as a new state; a render equal to an earlier candidate is merged, with both causes recorded on one state. This reduces duplication while preserving every cause that led to the same visible page.
+
+Every distinct state is frozen into a self-contained HTML file by inlining stylesheets, fonts, images, and form values and removing executable scripts. The live browser produces the screenshot, so the screenshot is not affected by minor rendering differences in the frozen file. The frozen HTML is nevertheless useful for offline inspection of text and structure and is kept as a first-class artifact.
+
+\subsection{Bounded LLM Roles}
+
+\paragraph{Step 4: proposing unseen blocks.}
+After the fixed checklist and click graph finish, the pipeline computes which source-inventoried blocks have never appeared. For each target, it prepares a bounded packet containing nearby template code, the block condition, source snippets that assign the relevant variables, recorded responses, confirmed container-click paths, an unconfirmed predicted trigger, and previous attempted paths. The LLM does not read the project repository. It proposes a response change and/or action sequence in the same candidate format used by the deterministic renderer, or records why it believes the block cannot be shown.
+
+\paragraph{Step 5b: executing proposals.}
+The browser executes every proposal with the same replay mechanism, timeout, comparison, freezing, and page checks as the fixed checklist. An endpoint that was never recorded or a field whose parent object does not exist is rejected. A proposal may add a field that was not present in the recording when its parent object exists, but the report marks the proposal with \texttt{addedFields}. Such a state is a hypothesis about frontend behavior, not evidence that the backend can emit that response.
+
+\subsection{Program Checks and Rule Walkthrough}
+
+\paragraph{Step 6: deterministic checks.}
+The implementation provides six single-page checks and five state-relation checks. Single-page checks report visible raw values such as \texttt{undefined}, \texttt{null}, \texttt{NaN}, or \texttt{Invalid Date}; text clipped without an ellipsis; text overflowing its box; a newly introduced page-level horizontal scrollbar; a page whose visible text collapses relative to the baseline; and a newly introduced uncaught script error. A request-library error that merely restates an injected network failure is kept separately as a lower-level \path{request-error-uncaught} item and is not counted in the six-rule total.
+
+Relation checks use the fact that the cause of each interface situation is known. For a given endpoint, the pipeline compares five pairs: a failed request that leaves the page identical to the successful baseline; request failure that looks identical to pending; failure that looks identical to an empty list; pending that looks identical to an empty list; and HTTP 403 that looks identical to HTTP 500. Equality uses the same structure, text, and pixel identity as state merging. A violated relation is a candidate usability issue because users may be unable to distinguish semantically different situations.
+
+\paragraph{Step 7: twenty-rule walkthrough.}
+The review stage selects states across pages and candidate groups in round-robin order. A shared cause, such as the same current-user endpoint failing on every page, is selected once before repeated instances are considered. By default the walkthrough selects twelve constructed states, with normal page images available as context. Each state packet includes the exact mutation and actions, what program checks already reported, and the normal and constructed screenshots. The LLM applies the repository's twenty UX rules, which cover task context, discoverability, visual hierarchy, layout and overflow, terminology, data readability, input, feedback, recovery, consistency, accessibility, confirmation, efficiency, traceability, and boundary states \cite{nielsen1994heuristics,wcag22}. It must return a result for every applicable rule and cite inspected screenshots for a proven finding.
+
+The walkthrough is bounded for cost and attention: each state consumes roughly 11,000--12,000 tokens. It is also bounded in authority. Results are candidate findings with a rule identifier, severity, observation, recommendation, and screenshot evidence. The pipeline itself does not reproduce them on a live deployment.
+
+\subsection{Implementation Boundary}
+
+The pipeline is implemented as a Python standard-library orchestrator over Node.js analysis and browser tools. It currently supports Vue SFC templates, requires the target frontend to be running, and uses Playwright for browser control and request interception \cite{playwright}. It can stop at either LLM handoff and resume after the required file is produced, or run with LLM stages disabled. The output directory preserves configuration, per-stage JSON, logs, frozen states, pages, and candidate records. The repository test suite contains 91 test functions; in the base environment used for this revision, 53 pass and 38 parser-dependent tests are skipped because optional Vue/Babel Node dependencies are absent. That skip behavior is itself a limitation of the lightweight setup rather than a claim of full parser coverage.
+
+\section{Study Design}
+
+\subsection{Subjects}
+
+We evaluate the pipeline on seven open-source Vue administrative applications, denoted P1--P7. They cover Vue 2 and Vue 3, JavaScript and TypeScript, and three widely used component systems: Element UI, Element Plus, and Ant Design Vue. Each project selects three to five representative management pages with lists, forms, dialogs, permissions, or table actions. The set is not a random sample of web applications. It is an industrial-style convenience sample of admin dashboards whose state surfaces include the common conditions that motivate the pipeline: authentication, navigation data, paginated lists, tables, forms, confirmation boxes, and overlays.
+
+All runs used Linux, Node.js 22.14, Python 3.12, Playwright-managed Chromium, and four parallel browser jobs. The target frontend of each project was started before the run. Each project completed all seven numbered stages, including the two LLM stages. The LLM stages used the prompt-and-file handoff implemented by the orchestrator.
+
+\subsection{Procedure and Verification}
+
+For each project, the run recorded baseline responses, instrumented Vue source files, linked fields and handlers, generated the endpoint/field/click checklist, rendered and froze distinct states, proposed and executed candidates for remaining blocks, ran the eleven deterministic checks, and reviewed selected states with the twenty UX rules. The source instrumentation was removed after the run by deleting only the added \texttt{data-u} and \texttt{data-uxb} attributes.
+
+The pipeline reports candidate findings; it does not establish product truth. Every one of the 245 candidates in the study was therefore verified manually by reading project source and reproducing the behavior in a running page. Candidates were classified as:
+\begin{itemize}[leftmargin=1.2em,topsep=2pt,itemsep=1pt]
+  \item \emph{valid}: the reported behavior reproduces and is a real product issue, including rare or low-impact triggers;
+  \item \emph{inaccurate description}: a real problem exists, but the tool's stated behavior, trigger, or explanation is wrong; and
+  \item \emph{false positive}: the behavior does not survive reproduction, is caused by the evaluation environment, or has no user-relevant effect.
+\end{itemize}
+
+Candidate counts include repeated instances of the same issue across pages and across checking mechanisms. The study therefore measures candidate yield and verification outcome, not unique-defect count. No exhaustive reachability oracle was available, so the study does not estimate recall over all possible states.
+
+\section{Results}
+
+\subsection{State Construction Yield}
+
+Table~\ref{tab:projects} summarizes the seven runs. The pipeline constructed 870 distinct states across 27 pages. Per-project state counts range from 49 on a three-page project to 279 on P7, and run time ranges from 13 to 57 minutes, with 174 minutes in aggregate. The growth in P7 follows both its larger page count and the number of endpoints, fields, and click paths that the pipeline executes.
+
+These states are constructed review samples, not an exhaustive state space. A candidate that leaves the page identical to the baseline is not counted, and equivalent states from different causes are merged. Conversely, a state may exist only because a recorded response was shaped in a way the production backend cannot emit. The number therefore measures the pipeline's ability to generate distinct, reproducible review material at a manageable cost, not backend state coverage.
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}llrrrrrrrrrr@{}}
+\toprule
+Project & Stack & Pages & States & Page checks & Relations & LLM & Candidates & Valid & Inaccurate & FP & Time \\
+\midrule
+P1 & Vue 3 + TS + Element Plus & 4 & 61 & 4 & 5 & 12 & 21 & 12 & 1 & 8 & 18m \\
+P2 & Vue 3 + TS + Element Plus & 3 & 49 & 0 & 9 & 9 & 18 & 18 & 0 & 0 & 13m \\
+P3 & Vue 2 + JS + Element UI & 3 & 89 & 15 & 1 & 14 & 30 & 23 & 4 & 3 & 14m \\
+P4 & Vue 3 + TS + Element Plus & 3 & 93 & 15 & 9 & 8 & 32 & 30 & 2 & 0 & 18m \\
+P5 & Vue 3 + TS + Ant Design Vue & 4 & 142 & 16 & 9 & 9 & 34 & 21 & 4 & 9 & 26m \\
+P6 & Vue 2 + JS + Element UI & 5 & 157 & 14 & 8 & 15 & 37 & 29 & 1 & 7 & 28m \\
+P7 & Vue 3 + TS + Element Plus & 5 & 279 & 13 & 48 & 12 & 73 & 40 & 0 & 33 & 57m \\
+\midrule
+Total & & 27 & 870 & 77 & 89 & 79 & 245 & 173 & 12 & 60 & 174m \\
+\bottomrule
+\end{tabular}
+\caption{Evaluation summary. Candidate counts include repeated issues across pages and checks. FP denotes false positives. ``Valid'' and ``Inaccurate'' are based on manual source inspection and live reproduction of every candidate.}
+\label{tab:projects}
+\end{table*}
+
+\subsection{Candidate Validity by Checking Mechanism}
+
+Table~\ref{tab:checks} breaks verification results down by mechanism. Overall, 173 of 245 candidates are valid (70.6\%), 12 accurately identify a real problem but describe it incorrectly, and 60 are false positives. The deterministic single-page checks produce 58 valid candidates out of 77 (75.3\%). Relation checks produce 41 out of 89 (46.1\%), and the LLM walkthrough produces 74 out of 79 (93.7\%).
+
+These precision differences should not be read as a direct ranking of mechanisms. The mechanisms observe different state sets and report different kinds of evidence. Single-page checks inspect every constructed state with a small set of measurable DOM properties. Relation checks inspect interface-level state pairs generated for all recorded endpoints. The LLM stage reviews a selected subset of twelve constructed states per project, plus normal-page context, and benefits from screenshots, source cause, and program findings. Selection, repeated page instances, and issue deduplication all affect the raw counts.
+
+\begin{table}[t]
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Mechanism & Reported & Valid & Valid rate \\
+\midrule
+Single-page checks & 77 & 58 & 75.3\% \\
+Relation checks & 89 & 41 & 46.1\% \\
+LLM walkthrough & 79 & 74 & 93.7\% \\
+\midrule
+Total & 245 & 173 & 70.6\% \\
+\bottomrule
+\end{tabular}
+\caption{Manual verification by checking mechanism. The mechanisms cover different and partially overlapping states, so the rates are descriptive rather than controlled comparisons.}
+\label{tab:checks}
+\end{table}
+
+\subsection{Why Candidates Fail}
+
+The most important result is the structure of the 72 invalid candidates. Table~\ref{tab:errors} groups them by root cause. The largest group, 47 candidates, occurs because a page showed a short-lived error message that was absent from the observation used to compare or explain the state. The consequences are systematic: a failure state is treated as having no feedback, so relation checks report failure as identical to empty or loading, and the LLM reviewer receives an incorrect description of the page. Forty-three of the 48 invalid relation candidates have this cause. P7 illustrates the scale: the live page displayed a roughly three-second failure message in 68 tested HTTP failure cases and a timeout message in 34 pending cases, but most candidate observations did not retain that transient message.
+
+This error reveals a property of interaction evidence: a single end-state snapshot is not always the right observation object. Structure, text, and pixels captured after settling can be identical because a message has already disappeared. A state representation for time-dependent feedback needs an event timeline or an explicit observation window, not only one terminal fingerprint. The implementation attempts to retain messages during capture, but the evaluated version still missed many framework-specific or delayed messages. That gap is directly responsible for most of the pipeline's false positives.
+
+The second group, ten candidates, comes from the blank-page rule. The rule measures a substantial drop in visible text, which also occurs when the application redirects to a login or 404 page or when a populated table becomes empty. The observed change is real, but the label ``almost blank'' conflates a routing outcome, a legitimate empty state, and true blank failure. The rule needs route and semantic context before it can describe the state correctly.
+
+Seven candidates treat a rejected business request or a failed form validation as an uncaught script error. A rejected promise can be logged by the browser even when the UI has already displayed a validation message or a business error dialog. Fixing this requires normalizing request and validation rejections as expected control flow rather than classifying every new browser error as a code defect. Five other candidates concern an advertising slot in which a pending or absent advertisement is visually identical; the observation is true, but the distinction has no meaningful user consequence. Two candidates are false positives from a 502 caused by the evaluation environment, and one is an LLM screenshot-description error.
+
+\begin{table}[t]
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.66\linewidth}r@{}}
+\toprule
+Root cause of invalid candidate & Count \\
+\midrule
+Short-lived error message missing from the captured state & 47 \\
+``Almost blank'' conflates empty, login, or 404 pages & 10 \\
+Business rejection or form validation treated as script error & 7 \\
+Benign change with no user-relevant effect & 5 \\
+Evaluation-environment 502 & 2 \\
+LLM misdescription of the screenshot & 1 \\
+\midrule
+Total & 72 \\
+\bottomrule
+\end{tabular}
+\caption{Root causes of the 12 inaccurate descriptions and 60 false positives. One temporal-observation defect explains most invalid relation candidates.}
+\label{tab:errors}
+\end{table}
+
+\subsection{Role of Source Anchors, Replay, and LLM Assistance}
+
+Source anchoring is useful in three ways. It defines content blocks that should be counted as coverage rather than treating every pixel difference as a new surface. It gives the renderer stable targets for buttons and overlays that component libraries move elsewhere in the DOM. It also supplies the click graph with variables, props, events, and conditions that a black-box clicker cannot infer. The graph is especially valuable for nested workflows: a row-level action inside a dialog is not clicked before the dialog can be opened, and a predicted route that requires a selected row or a write response is scheduled with that condition.
+
+Replay provides repeatability and causal attribution. Every candidate starts from the same recorded baseline, and every state records exactly one response or action path as its cause. This makes relation checking possible: the pipeline knows that pending, 403, 500, and empty states refer to the same endpoint and therefore can compare their visible outcomes. It also enables state merging, because equivalent outputs from different mutations retain all causes without multiplying screenshots.
+
+The bounded LLM stages contribute where deterministic rules are weak. The proposal stage is invoked only for source blocks that remain unseen and receives a compact origin packet; the browser still decides whether a proposal reaches its target. In the walkthrough stage, the model sees the state cause and program findings, which keeps attention on the effect of a concrete change. The high verified rate of 74/79 for selected walkthrough candidates supports this use of an LLM as an interpreter of rendered evidence. It does not establish that an LLM can enumerate states, validate backend behavior, or replace manual confirmation. One screenshot description in P6 was still wrong, and some low-yield states came from unrealistic LLM-added responses.
+
+\subsection{Cost and Operational Boundary}
+
+The full run time is 13--57 minutes per project and 174 minutes in aggregate, with four parallel browser jobs. The dominant costs are repeated browser launch and replay, screenshot and pixel comparison, click-graph execution, and the selected LLM review. A default review limit of twelve constructed states keeps the per-project LLM cost bounded; each selected state costs about 11,000--12,000 tokens. Full review of every constructed state would scale linearly and is not the default.
+
+The study also exposes what the automated pipeline does not do. There is no built-in live confirmation stage: after the seven stages, a human reads source and reproduces each candidate in a running application. This is acceptable for an experience report because the human review is reported explicitly, but it means the output is a triage queue, not an issue tracker. The project-specific configuration also remains necessary. The tool needs a route-to-file map, a login recipe or stored credentials, and a working frontend server. On larger or unusual applications, adapter work is likely to exceed the cost of a single run.
+
+\section{Discussion and Lessons}
+
+\paragraph{Review the cause, not just the screen.}
+The most useful operational change is that every state has a known cause. A reviewer can see which endpoint was changed, which response field was set, which buttons were clicked, and which source blocks appeared. This changes the conversation from ``the page looks wrong'' to ``this failed request leaves the table visually identical to an empty list.'' Causal provenance also makes LLM output easier to audit because the model is asked to explain the consequence of a specific mutation.
+
+\paragraph{Observe transitions, not only settled screens.}
+The 47 missed-message errors show the central limitation of a terminal-state viewpoint. Toasts, notifications, loading indicators, debounce windows, retries, and redirects are temporally extended. A robust state artifact should combine the final structure with a timestamped event trace of messages, route changes, network outcomes, and visible block transitions. Capturing only after network activity and a settling delay can erase precisely the feedback that distinguishes failure from empty or loading.
+
+\paragraph{Deterministic checks need semantic scope.}
+Measuring text length, overflow, raw values, and scrollbars is useful because the properties are objective. Turning those measurements into a defect still requires context. A large text drop may be a legitimate navigation event; a rejection may be a business rule; a blank advertising slot may be intended. The next improvement is not more rules but stronger state and route context: classify the destination page, preserve the originating request, distinguish expected rejections, and let rules return not applicable with a reason.
+
+\paragraph{The LLM is a reviewer of a prepared packet.}
+The LLM walkthrough performs well on selected states because the pipeline precomputes the expensive and unstable parts: browser execution, replay, state identity, screenshots, program findings, and cause. The model reads a small, coherent package and returns a structured judgment. The proposal stage is similarly constrained: it proposes a response or action plan, and the browser verifies whether the target block appears. This division is more defensible than open-ended browser agency because each model output has a deterministic execution boundary.
+
+\paragraph{Human reproduction is a real cost.}
+Every one of the 245 candidates was checked manually. This was essential: without it, the 47 transient-message failures and the 10 misclassified blank states would have looked like product findings. The practical workflow should spend its automation budget on reducing those high-volume error classes before asking reviewers to triage the remainder. Event capture, route-aware blank detection, and expected-rejection classification would remove a large fraction of the verification workload observed here.
+
+\section{Threats to Validity}
+
+\paragraph{Construct validity.}
+A constructed state may not correspond to a backend-reachable state. The generic checklist changes one recorded value at a time, but it does not consult API types, business invariants, or backend validation. Emptying a list also zeroes nearby total and count fields, which avoids one obvious inconsistency but does not establish full realism. The LLM proposal stage can add an unobserved field when its parent object exists. The \texttt{addedFields} marker makes this visible, yet a reviewer still has to judge whether the backend could return the result. The study's manual verification checks product behavior in the running page; it does not prove that every input state is realistic.
+
+\paragraph{Internal validity.}
+All candidates were verified manually by reading source and reproducing the behavior, but the verification was not independently blinded and no inter-rater agreement was measured. The same researchers who designed the pipeline interpreted its outputs. A mistaken reproduction could therefore affect the reported valid, inaccurate, and false-positive categories. The cause classification is also descriptive: one candidate can involve both a temporal capture problem and a rule-scoping problem.
+
+\paragraph{External validity.}
+The evaluation covers seven open-source Vue administrative dashboards with table, form, and overlay workflows. It does not cover SSR applications, mobile-first products, non-Vue frameworks, complex GraphQL workflows, feature-flag combinations, or large multi-service enterprise systems. The implementation explicitly supports only Vue SFC templates and relies on component naming for several overlay and message patterns. The numbers should transfer as evidence of feasibility for similar Vue admin applications, not as universal precision for web interaction review.
+
+\paragraph{Conclusion validity.}
+The study does not estimate recall over all reachable states or unique defects. It does not compare the pipeline against human-only review, crawler-only exploration, or an LLM browser agent under matched budgets. Candidate counts contain repeated issues across pages and checking mechanisms. The results support a feasibility and experience claim: the pipeline constructs many replayable states and exposes meaningful review material, while also producing substantial false positives in specific, diagnosable categories.
+
+\section{Related Work}
+
+\paragraph{State-based web testing.}
+Crawljax infers UI state changes and builds state-transition graphs for AJAX applications \cite{mesbah2008crawling,mesbah2012crawling}. Marchetto et al.\ model AJAX applications as state-based systems and derive test sequences from user-visible behavior \cite{marchetto2008state}. Mesbah and van Deursen test AJAX interfaces with invariants rather than only pixel comparisons \cite{mesbah2009invariant}. Our work shares the emphasis on states and invariants but starts from recorded responses and source conditions, provides an explicit mutation cause for each state, and freezes review artifacts rather than relying on a live crawl. The click dependency graph is a narrow source-aware construction aid, not a general crawling algorithm.
+
+\paragraph{Dynamic exploration and LLM agents.}
+YURA Scanner uses a goal-based LLM agent to execute web tasks and reports missing state as a dominant failure mode \cite{stafeev2025yura}. WebArena and Mind2Web provide realistic environments and benchmarks for web agents \cite{zhou2024webarena,deng2023mind2web}, and SeeAct studies visual grounding for generalist agents \cite{zheng2024seeact}. These systems explore tasks and optimize completion. Our system uses the LLM after deterministic construction has identified a residual source block, and it executes the proposal in a controlled replay context. A proposal is accepted only when the browser shows the target block and a reviewer still verifies any product finding.
+
+\paragraph{Front-end static analysis.}
+Framework-aware analysis can recover template conditions and dataflow that a browser trace cannot explain. TranSPArent abstracts single-page-application frameworks and performs backward taint analysis for Vue, React, and Angular \cite{transparent2026}. Our pipeline also uses framework facts, but for a narrower purpose: inventorying visible units, connecting recorded response fields to template locations, and scheduling clicks. It combines the Vue SFC compiler \cite{vuecompiler}, Babel parser and traversal \cite{babel}, and the TypeScript/Vue language service \cite{typescript,vuelang}. The implementation preserves uncertainty as open conditions or opaque handlers rather than claiming a complete static model.
+
+\paragraph{Mocks, replay, and test oracles.}
+Record/replay, request interception, and browser automation are established engineering practices \cite{playwright}. The oracle problem is also well studied: deciding whether an execution is correct is often harder than producing it \cite{barr2015oracle}. Our deterministic checks do not solve the general oracle problem. They define a small set of measurable page properties and state relations whose causes are known. Visual GUI testing research shows that maintenance and fragility are persistent costs \cite{alegroth2014visual,alegroth2016maintenance}; our combination of structure, full text, and screenshots is an attempt to make equality checks reproducible while preserving visual evidence. The study shows that temporal UI feedback remains difficult even when the comparison combines these modalities.
+
+\paragraph{UX inspection.}
+Heuristic evaluation and accessibility guidance provide vocabulary for interaction review \cite{nielsen1994heuristics,wcag22}. The contribution here is not a new list of heuristics. It is the connection between a rule and a constructed state that carries its mutation, actions, screenshots, program findings, and source context. The twenty-rule walkthrough is useful because the state package supplies evidence for the heuristic; it still produces candidates that require human confirmation.
+
+\section{Conclusion}
+
+Interaction review needs a state artifact that survives the handoff from a reviewer to a developer. Screenshots alone show an outcome without a controlled cause. Crawler traces show a path without a stable replay artifact. Static analysis shows code facts without the rendered state. This paper presented a replay-based pipeline that combines these pieces for Vue applications: source-grounded content blocks, reversible instrumentation, field and click linking, single-variable response mutations, hierarchical interaction paths, normalized state identity, frozen HTML and screenshots, eleven program rules, and two bounded LLM roles.
+
+On seven Vue administrative applications, the pipeline constructed 870 distinct states across 27 pages in 174 minutes and produced 245 review candidates. Manual verification found 173 valid findings, 12 inaccurate descriptions, and 60 false positives. The analysis of those errors is as important as the candidate count. Nearly half of all invalid candidates, and almost all invalid relation candidates, came from a single temporal-observation gap: short-lived feedback disappeared before the state was compared. The remaining errors show the need for route-aware blank detection, expected-rejection handling, and domain relevance. The practical conclusion is that replay and source grounding make interaction review substantially more inspectable, but the next engineering priority is not a larger autonomous agent. It is a better timeline of what the page showed, when it showed it, and why that observation matters.
+
+\balance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,405 @@
+\documentclass[sigconf,screen,review,anonymous]{acmart}
+
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{microtype}
+\usepackage{balance}
+
+\definecolor{wdblue}{HTML}{EAF2FA}
+\definecolor{wdgreen}{HTML}{EAF5EF}
+\definecolor{wdorange}{HTML}{FFF1E3}
+\definecolor{wdslate}{HTML}{F3F4F6}
+
+\setlength{\emergencystretch}{3em}
+
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\acmConference[FSE '27]{Companion Proceedings of the 35th ACM International Conference on the Foundations of Software Engineering}{July 12--16, 2027}{Shenzhen, China}
+\acmBooktitle{Companion Proceedings of the 35th ACM International Conference on the Foundations of Software Engineering (FSE '27), July 12--16, 2027, Shenzhen, China}
+
+\title{From Vue Source to Controlled Replay: A Practitioner-Oriented Pipeline for Interaction Review}
+
+\author{Anonymous Author(s)}
+\affiliation{%
+  \institution{Anonymous Institution}
+  \country{}
+}
+\email{anonymous@example.com}
+
+\begin{document}
+
+\begin{abstract}
+Interaction review in enterprise web applications often begins with an unstable screen observation: an empty table may mean no data, a rejected request, or a request still in flight. We present \texttt{webDetector}, an implemented pipeline for Vue single-file-component applications that derives content and functional obligations from source, compiles normal and abnormal workflow scenarios, and replays them against the real frontend in isolated browser contexts. The pipeline links response fields to templates using Babel, TypeScript, and the Vue language service; builds click and functional dependency graphs; executes multi-step scenarios with request mocks, UI assertions, and product-native form submission; and compares states through normalized DOM, visible text, observed messages, and screenshots. Risk-first scheduling, protected control/variant groups, budgets, a virtual page clock, and validated reuse control cost while browser contexts remain isolated.
+
+We evaluate the current implementation in two bounded settings. In a program-only run over 27 routes from seven Vue administration systems, \texttt{webDetector} completed in 4,794.0 seconds, formed 1,208 breadth states excluding normal pages, reached 90 of 96 identified functions, tested 34 dependency edges, and matched 39 of 66 fixed reference behavior groups (17 of 23 high-risk groups). On a fixed collection of 111 frozen review packets, the compact review path organized 27 batches in 551.11 seconds using 697,496 tokens, with 61 of 66 combined program-and-model reference matches and direct descriptions of 18 of 23 high-risk consequences. These results establish feasibility and expose concrete engineering limits; they do not establish exhaustive interaction coverage, production reachability, or autonomous defect confirmation. Every output remains a candidate for human review.
+\end{abstract}
+
+\ccsdesc[500]{Software and its engineering~Software testing and debugging}
+\ccsdesc[300]{Human-centered computing~Empirical studies in HCI}
+
+\keywords{web testing, interaction review, Vue, controlled replay, UI state, industry experience}
+
+\maketitle
+
+\section{Introduction}
+
+An enterprise administration page can pass every happy-path check and still fail in the state a user actually encounters. A list request returns HTTP 500, the table empties, and a toast reports the failure for two seconds. A relation checker that settles after the toast disappears sees the same DOM as an empty result set. A state-of-practice review begins to look like a product defect; a quick local reproduction contradicts it; and the conversation moves from the page to the accuracy of the fixture. The expensive artifact is not the screenshot. It is a trustworthy account of what was changed, what the page displayed, and whether the observation survived another run.
+
+Existing web-testing practice addresses individual parts of this problem. Crawlers infer state transitions from dynamic DOM changes \cite{mesbah2008crawling,mesbah2012crawling}, state-based testers derive sequences from observed behavior \cite{marchetto2008state}, and invariant-based methods evaluate interface properties rather than only pixel equality \cite{mesbah2009invariant}. Static framework analyses recover template and dataflow relationships \cite{transparent2026}, while browser agents use language models to pursue user goals across pages and workflows \cite{stafeev2025yura,zhou2024webarena,deng2023mind2web,zheng2024seeact}. These approaches help reach or explain a state. They do not, by themselves, produce a review packet in which a controlled source of change, a multi-step interaction, the rendered output, and a reproducible offline artifact remain bound together.
+
+This paper reports \texttt{webDetector}, a pipeline we built for interaction review of Vue single-file-component (SFC) applications. The implementation starts from three inputs: a running frontend, its source repository, and a project configuration that maps routes to page files and, when needed, describes login. It records API baselines, inventories source-defined content and operations, predicts field and control dependencies, compiles executable scenarios, replays them against the real frontend, and writes review artifacts. Write requests during replay are intercepted and mocked. Recording, login, and account setup still contact the configured test service.
+
+The intended practitioner workflow is review at the level of a concrete obligation and a controlled state. Suppose a page opens an edit dialog, loads a record, allows an edit, and submits a write. A static planner can identify the operation, its entry control, shared state, write request, feedback, and consequence on the list. A multi-step scenario can then ask whether a failed read still permits a save, whether retrying creates a duplicate write, or whether an old search response overwrites a newer one. The browser executes those questions with a normal control and an abnormal variant, while recording requests, form values, visible text, screenshots, and step assertions. This is source-derived obligation checking under controlled replay, not an assertion that every generated sequence is possible in production.
+
+We ask two operational questions. RQ1 measures what coverage, dependency reach, reference matching, and cost the current program path attains across the 27-route sample. RQ2 measures how the compact review path behaves on a fixed collection of 111 frozen review packets. The two settings have different units of analysis, so we report them separately and claim neither general recall nor controlled superiority over an external baseline.
+
+The contributions are:
+\begin{itemize}[leftmargin=1.2em,topsep=2pt,itemsep=1pt]
+  \item An executable pipeline for Vue applications that connects source-derived content blocks, response-field links, page-local functional graphs, semantic multi-step paths, controlled replay, runtime assertions, and frozen review artifacts.
+  \item A bounded replay and scheduling design that separates static prediction from runtime confirmation, isolates write requests to Mock replay, protects normal controls and variants, respects depth budgets, and falls back to isolated execution when prefix or session reuse is not valid.
+  \item An evaluation of the current implementation on 27 routes and a fixed 111-packet review collection, reporting state formation, functional and dependency reach, reference matches, runtime, token cost, and concrete limits.
+  \item Operational lessons about temporal evidence, source anchors, replay provenance, model handoff, and the cost of human confirmation. The study covers seven open-source Vue administration systems as an industry-relevant convenience sample; it is not a deployment in a proprietary company.
+\end{itemize}
+
+\section{Industrial Setting and Scope}
+
+Enterprise management systems commonly combine tables, filters, forms, dialogs, permission-dependent menus, confirmation boxes, and asynchronous writes. The user interface is assembled from reusable components, and most behavior is driven by API responses rather than static markup. A reviewer who opens the page with ordinary test data sees only the successful branch. The branches that matter for interaction quality often require an empty response, an authorization failure, a null nested object, a long label, or a sequence such as open dialog, edit row, submit, fail, and retry.
+
+We use the term \emph{source-derived functional obligation} for a conditionally present UI element or an operation whose presence or effect is inferred from application code. The obligation records a file, line, condition, associated operation, and the content block that could satisfy it. It may be a branch, overlay, tab, message, table action, form submission, refresh, or dependent query. The inventory is heuristic: it identifies surfaces worth attempting in a real browser. It is neither a formal specification nor a proof that the frontend must handle every possible input.
+
+The review unit is a \emph{controlled replay state}. For route $r$, let $b$ be the recorded response baseline, $\mu$ a response mutation or write Mock, $a$ an action sequence, $o$ the browser observation, and $f$ the frozen artifacts. A state is
+\begin{equation}
+  s = \langle r, b, \mu, a, o, f \rangle .
+\end{equation}
+The tuple makes the cause inspectable: a reviewer can see which request, field, hold, or write response was controlled, which actions were executed, and what the frontend rendered. It is a constructed state for review. The mutation may be inconsistent with backend validation, and the final observation does not prove production reachability.
+
+The implementation is shaped by three practical requirements: source locations must stay visible after replay, so that a missing screen or suspicious field can be discussed as an implementation obligation; execution must be repeatable enough to compare a normal control with a failure or temporal variant; and model and deterministic outputs must remain triage clues until a person inspects the source and reproduces the behavior. These requirements also bound the evaluation.
+
+\section{webDetector Architecture}
+
+\texttt{webDetector} uses a Python standard-library orchestrator over Node.js analysis and browser tools. A run is resumable by stage, records status and timing, and can pause for model handoff in file mode. The implemented flow has five conceptual stages. First, baseline acquisition records responses from a normal visit and validates page stability. Second, source modeling builds content blocks, field links, click dependencies, page functions, and functional side effects. Third, scenario construction combines endpoint- and field-level breadth candidates with functional graph rules, derives fixtures, and compiles each hypothesis into actions, request rules, a virtual-clock plan, and assertions. Fourth, controlled execution replays compiled scenarios in isolated contexts and records traces. Fifth, deterministic checks, optional model roles, and human triage organize the frozen evidence. These stages are not a claim of completeness: every failed binding or skipped plan remains explicit.
+
+Figure~\ref{fig:pipeline} shows how source-derived plans meet runtime evidence. The functional graph uses \texttt{shares}, \texttt{enables}, \texttt{disables}, and \texttt{affects} edges to select page-local hypotheses. Breadth mutations cover request-level and field-level states; rule families R01--R09 cover multi-step consequences. The scheduler orders both kinds of work under budgets, while validated preparation artifacts are reused only for the same source, configuration, and session scope. The replay workspace fulfills recorded reads from the baseline, answers declared writes with scenario mocks, blocks unmatched writes, and records results as \texttt{pass}, \texttt{candidate}, or \texttt{inconclusive}. Observed gaps can trigger one bounded follow-up layer. Model assistance operates only on residual-block proposals or frozen review packets; it never controls the browser or turns a candidate into a verified defect.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  x=1mm,y=1mm,
+  box/.style={draw=black!45, line width=.45pt, rounded corners=2pt, align=center, font=\scriptsize, inner sep=2.5pt, minimum height=13mm, text width=27.5mm},
+  plan/.style={box, fill=wdblue},
+  run/.style={box, fill=wdgreen},
+  mod/.style={box, fill=wdorange},
+  resultbox/.style={box, fill=wdslate},
+  arr/.style={-{Latex[length=1.8mm,width=1.3mm]}, draw=black!55, line width=.5pt},
+  darr/.style={arr,dashed}
+]
+\node[plan] (src) at (0,0) {\textbf{Source model}\\blocks, field links,\\functions, effects};
+\node[plan] (plan) at (35,0) {\textbf{Scenario compiler}\\breadth + R01--R09\\actions, mocks, asserts};
+\node[plan] (sched) at (70,0) {\textbf{Risk scheduler}\\priority, budgets,\\validated reuse};
+\node[run] (replay) at (105,0) {\textbf{Isolated replay}\\request rules, mocks,\\virtual clock};
+\node[run] (evid) at (140,0) {\textbf{Evidence \& checks}\\states, traces, packets\\program + relation + UX};
+
+\draw[arr] (src) -- (plan);
+\draw[arr] (plan) -- (sched);
+\draw[arr] (sched) -- (replay);
+\draw[arr] (replay) -- (evid);
+
+\node[mod] (model) at (140,-29) {\textbf{Optional model}\\residual proposal /\\frozen walkthrough};
+\node[resultbox] (human) at (140,-46) {\textbf{Human triage}\\review lead +\\source evidence};
+\draw[darr] (evid.south) -- (model.north);
+\draw[arr] (model) -- (human);
+
+\draw[darr] (135,-7) -- (135,-15) -- (35,-15) -- (plan.south);
+\node[fill=white, inner sep=1pt, font=\scriptsize] at (85,-15) {evidence gap $\rightarrow$ one bounded follow-up};
+\end{tikzpicture}
+\caption{Implemented \texttt{webDetector} flow. Blue stages analyze source and compile risk-aware plans; green stages isolate execution and build review evidence; orange denotes bounded optional model assistance. The dashed path is an evidence-gap follow-up, not unrestricted online search.}
+\Description{A five-stage pipeline from source modeling and scenario compilation through risk scheduling, isolated replay, and evidence checks, with optional model assistance and human triage.}
+\label{fig:pipeline}
+\end{figure*}
+
+\section{Source-Derived Obligations and Plans}
+
+\subsection{Inventory and reversible source anchors}
+
+The inventory parses Vue SFC templates with the Vue compiler \cite{vuecompiler}. It extracts conditional branches, overlays such as dialogs and drawers, tab panes, and static message text found in scripts or imported JavaScript and TypeScript files. Each unit stores its source file, starting and ending line, static text, display condition, parent block, and whether it appears inside a loop row. A second pass records template change points: data-dependent presence, repetition, text, state attributes, classes and styles, inputs, bound data, and event handlers with their parameter sources.
+
+To connect source units to the rendered DOM, the tool temporarily inserts \texttt{data-u} attributes on content blocks and \texttt{data-uxb} attributes on click-bearing elements. Insertion stays on the original line so line numbers remain stable. Restoration removes only the added attributes without rewriting the rest of the file, preserving encoding and line endings. The marker is an anchor, not a claim that every component-library element has a stable DOM node. Some templates, slots, teleports, and custom overlays require marker propagation or text matching; unsupported cases remain unobserved.
+
+The source pass also extracts page-local user operations. For each operation, bindings identify entry controls, parameters, written and read state, request helpers, response handling, feedback, and related content blocks. Fields shared by two operations or one operation that changes the prerequisites of another become candidate relations. The graph uses four relation labels: \texttt{shares}, \texttt{enables}, \texttt{disables}, and \texttt{affects}. These are same-route hypotheses backed by source syntax or observed runtime state. They do not cross service boundaries or prove backend semantics.
+
+\subsection{Field linking and click dependencies}
+
+Field-to-template linking combines Babel syntax and scope analysis \cite{babel}, the TypeScript compiler API \cite{typescript}, and the Vue language tools \cite{vuelang}. The analysis follows API helpers, destructuring, aliases, assignments, composable returns, wrapper functions, computed values, component properties, emitted events, and template loops. A syntactically plausible path is marked verified only when it is found in a recorded response. Ambiguous or unresolved links remain unresolved rather than being promoted by name equality alone.
+
+Static linking has a practical verification step. The click probe replaces selected first-row text values and large integers with unique sentinels, opens the page, and clicks labeled controls one at a time. A sentinel that appears only after a click gives direct browser evidence that the action exposes the field. The probe is bounded and skips fields already validated through code flow unless a stricter verification mode is requested. It can still miss row actions with unusual timing or side effects.
+
+For nested actions, the block graph predicts which control may reveal a target overlay. Template nesting supplies containment edges. Handler analysis follows project functions and extracts assignments to variables read by display conditions, props and models passed to children, emitted events, refs to component-library dialogs, and confirmation branches. An edge with no remaining condition is certain; a planned edge has arrangeable conditions; an open edge still requires a condition to be solved. The browser attempts the graph level by level. A shown block confirms an edge, an unexpected block becomes a runtime-discovered edge, and an unshown prediction stays unconfirmed. Opaque controls are still attempted once when possible.
+
+The distinction between prediction and confirmation matters during review. A field link can explain why a recorded field is worth mutating, but only the browser demonstrates whether the mutation changed the page. A click edge can schedule a path, but a failed attempt is not evidence that the block is unreachable, because another entry, more specific data, or a different product state may exist.
+
+\subsection{Semantic paths and executable scenarios}
+
+The functional stage compiles a finite set of normal and abnormal multi-step templates around page-local operations. It covers create and delete outcomes, failed write followed by retry, edit recovery and target-row submission, query ordering with late or failed responses, shared forms, repeated submission, write/read-back consistency, and reload consistency. Each path pairs an operation with its expected control or consequence. For example, a read-before-save scenario records whether a failed detail read leaves the user able to submit an edit, while a search-order scenario checks whether an older response replaces a newer result.
+
+The scenario compiler lowers an abstract path into concrete browser actions, response rules, request holds, and assertions. A scenario is executable only when its entry control, request binding, and at least one meaningful assertion can be resolved. Unresolved scenarios are written to a skipped file with the missing condition. This prevents a path template from appearing as coverage merely because it was generated.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  x=1mm,y=1mm,
+  base/.style={draw=black!45, line width=.45pt, rounded corners=2pt, align=center, font=\scriptsize, inner sep=2.2pt, minimum height=8.5mm, text width=65mm},
+  pair/.style={base, text width=27.5mm, minimum height=10mm},
+  resultbox/.style={base, text width=19mm, minimum height=7mm, fill=wdslate},
+  plan/.style={base, fill=wdblue},
+  run/.style={base, fill=wdgreen},
+  arr/.style={-{Latex[length=1.6mm,width=1.2mm]}, draw=black!55, line width=.5pt},
+  link/.style={draw=black!55, line width=.5pt}
+]
+\node[plan] (graph) at (0,0) {\textbf{Functional graph}\\shares, enables, disables, affects, cycles};
+\node[plan] (rules) at (0,-13) {\textbf{Rule families}\\R01--R09 plus create/delete outcomes};
+\node[pair, plan] (normal) at (-16,-27) {\textbf{Normal}\\control};
+\node[pair, plan] (abnormal) at (16,-27) {\textbf{Abnormal}\\variant};
+\coordinate (split) at (0,-21);
+\coordinate (merge) at (0,-34);
+\node[run] (compile) at (0,-42) {\textbf{Executable scenario}\\actions $\mid$ request rules / mocks $\mid$ virtual clock $\mid$ assertions};
+\node[resultbox] (pass) at (-23,-55) {\texttt{pass}};
+\node[resultbox] (cand) at (0,-55) {\texttt{candidate}};
+\node[resultbox] (inc) at (23,-55) {\texttt{inconclusive}};
+
+\draw[arr] (graph) -- (rules);
+\draw[arr] (rules.south) -- (split);
+\draw[link] (split) -| (normal.north);
+\draw[link] (split) -| (abnormal.north);
+\draw[link] (normal.south) -- (-16,-34) -- (0,-34);
+\draw[link] (abnormal.south) -- (16,-34) -- (0,-34);
+\draw[arr] (merge) -- (compile.north);
+\draw[link] (compile.south) -- (0,-49);
+\draw[link] (-23,-49) -- (23,-49);
+\draw[arr] (-23,-49) -- (pass.north);
+\draw[arr] (0,-49) -- (cand.north);
+\draw[arr] (23,-49) -- (inc.north);
+\end{tikzpicture}
+\caption{Functional dependencies are compiled into paired executable scenarios. A result is promoted to \texttt{candidate} only from observed assertion evidence; missing actions, requests, or observations remain \texttt{inconclusive}.}
+\Description{A functional dependency graph is lowered to rule families, paired normal and abnormal scenarios, executable actions, request rules, virtual clock operations, and assertions, producing pass, candidate, or inconclusive.}
+\label{fig:scenarios}
+\end{figure}
+
+Figure~\ref{fig:scenarios} summarizes the lowering path. The functional graph is a source-backed hypothesis space, not a test-suite verdict. Rule families such as R01--R09 select meaningful page-local operations, preserve a normal control beside each abnormal variant, and compile only when entry actions, request bindings, and observable assertions can all be resolved.
+
+\paragraph{Form editing.}
+Edit scenarios do not mutate Vue component state. The runtime locates one visible dialog, fills uniquely identifiable inputs, preserves the product's own validation and submit control, and records the posted method, path, payload, feedback, and target identifier. Missing or ambiguous dialogs produce an inconclusive result. This keeps the browser evidence tied to the code path a user would execute.
+
+\paragraph{Write isolation.}
+During replay, all recorded reads are fulfilled from the baseline unless the scenario explicitly changes or holds one request. Write requests are intercepted and supplied by scenario mocks. An unmatched request can block the scenario and is recorded as an error. This guarantee applies to replay. The initial recording, login, and account setup still call the running test service.
+
+The generated scenarios are bounded review plans. Their path families are finite, page-local, and selected by rules or risk. They neither enumerate the interaction space nor establish that an abnormal request is valid for a production backend. A scenario that fails to bind is a planning gap; a scenario that executes without an assertion violation is only the result of the evaluated obligations.
+
+\section{Controlled Replay and Scheduling}
+
+\subsection{Replay contexts and state identity}
+
+Every executed candidate starts from a recorded baseline in a browser context prepared with the configured storage state or login. The renderer records the actual request that matched the mutation, the status or timeout behavior, actions attempted, final route, visible text, normalized DOM structure, visible content-block identifiers, screenshot, page measurements, browser errors, and written responses. The baseline is checked for stability before state construction proceeds.
+
+State identity combines normalized DOM structure, visible text, and full-page pixels after learned volatile regions are excluded. Time-observed messages are also compared, which is necessary because a short-lived toast can distinguish a failed request from an empty result even when the settled DOM is identical. A candidate equal to the baseline is not counted as a new state; equivalent outputs from different causes are merged while retaining both causes. Equality remains a reproducible browser observation, not semantic equivalence.
+
+Each distinct state is frozen as a PNG and a self-contained HTML artifact. The HTML inlines local resources and form values and removes executable scripts. The live browser supplies the screenshot. Frozen HTML supports offline inspection of text and structure, although icons, canvas content, or external resources can differ slightly from the live page.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  x=1mm,y=1mm,
+  base/.style={draw=black!45, line width=.45pt, rounded corners=2pt, align=center, font=\scriptsize, inner sep=2.2pt, minimum height=8.5mm, text width=65mm},
+  mini/.style={base, text width=28mm, minimum height=7mm, fill=wdgreen},
+  mod/.style={base, text width=30mm, minimum height=8mm, fill=wdorange},
+  resultbox/.style={base, text width=30mm, minimum height=8mm, fill=wdslate},
+  plan/.style={base, fill=wdblue},
+  run/.style={base, fill=wdgreen},
+  arr/.style={-{Latex[length=1.6mm,width=1.2mm]}, draw=black!55, line width=.5pt},
+  link/.style={draw=black!55, line width=.5pt}
+]
+\node[plan] (input) at (0,0) {\textbf{Controlled input}\\normal baseline + one mutation + action prefix};
+\node[run] (browser) at (0,-13) {\textbf{Isolated browser context}\\request interception $\mid$ write mocks $\mid$ virtual clock};
+\node[font=\scriptsize\bfseries] at (0,-21) {Persisted observation};
+\node[mini] (req) at (-16,-27) {request trace};
+\node[mini] (msg) at (16,-27) {message / route events};
+\node[mini] (dom) at (-16,-36) {DOM / text / layout};
+\node[mini] (shot) at (16,-36) {screenshot / frozen HTML};
+\node[run] (checks) at (0,-45) {\textbf{Deterministic checks}\\single-page $\mid$ relation $\mid$ automated UX};
+\node[mod] (model) at (-16,-57) {optional frozen review};
+\node[resultbox] (human) at (16,-57) {human triage};
+
+\draw[arr] (input) -- (browser);
+\draw[link] (browser.south) -- (0,-23);
+\draw[link] (-16,-23) -- (16,-23);
+\draw[arr] (-16,-23) -- (req.north);
+\draw[arr] (16,-23) -- (msg.north);
+\draw[arr] (req) -- (dom);
+\draw[arr] (msg) -- (shot);
+\draw[link] (dom.south) -- (-16,-41);
+\draw[link] (shot.south) -- (16,-41);
+\draw[link] (-16,-41) -- (16,-41);
+\draw[arr] (0,-41) -- (checks.north);
+\draw[link] (checks.south) -- (0,-52);
+\draw[link] (-16,-52) -- (16,-52);
+\draw[arr] (-16,-52) -- (model.north);
+\draw[arr] (16,-52) -- (human.north);
+\end{tikzpicture}
+\caption{Controlled replay binds one input change and one action prefix to a persisted evidence package. Program checks use measured observations; the optional model receives only frozen material and never executes a browser action.}
+\Description{A controlled input enters an isolated browser, producing request, message and route, DOM, layout, screenshot, and frozen HTML evidence that feeds deterministic checks, optional model review, and human triage.}
+\label{fig:evidence}
+\end{figure}
+
+Figure~\ref{fig:evidence} shows why a screenshot alone is not the review state. The persisted object includes the controlled input, request outcomes, route and message events, normalized DOM and layout measurements, and frozen visual artifacts. Program checks read this package before any model sees it. If an assertion lacks a matching request, completed action, or observation window, the result is \texttt{inconclusive}; it is not silently converted into a pass.
+
+\subsection{Scheduling, budgets, and early follow-ups}
+
+Risk-first scheduling moves candidates likely to affect task completion or trust before visually minor variants. The ranking uses request activity, repeated errors, blank or severely reduced pages, form submission evidence, and write outcomes. It orders work; it does not classify a defect. When a stable page produces no visible change across two values of the same field, a risk mode can skip remaining values. A write variant may also be deferred when its control produces no matching write request. These skips are reported, because an intermediate value or a delayed callback can still reach a unique branch.
+
+Depth execution uses two protections that matter under a fixed time budget. Candidate groups rotate across risk categories, and an already-started normal-control or variant group remains eligible to finish. Control protection reduces the chance that a slow variant is evaluated without its normal baseline; it does not eliminate selection bias. Adaptive follow-ups are admitted only after a matching control and specific completed evidence, run as same-route pairs, and are capped at one follow-up layer. They can find a follow-on question exposed by an abnormal result, but they can also miss a cause outside the heuristic set.
+
+\subsection{Reuse and isolation}
+
+Repeated browser work dominates runtime. \texttt{webDetector} therefore reuses only artifacts whose equivalence has been checked:
+\begin{itemize}[leftmargin=1.2em,topsep=2pt,itemsep=1pt]
+  \item \emph{Virtual page clock and timeout sharing.} A controlled page clock advances finite animations and timer-driven messages so that screenshots are less sensitive to wall time. Timeout observations may share preparation when the initial state and pending response are identical, while still preserving the original result record.
+  \item \emph{Static-asset reuse.} Complete 200 responses for same-origin, non-private static scripts, styles, fonts, and images can be served from a snapshot within one run. API responses and private or partial static content are not cached.
+  \item \emph{Validated baseline and login reuse.} A recorded baseline is reused only after its source/configuration signature and stability checks pass; recheck mode compares fresh bytes before reuse. A login state can be reused by a later stage only when configuration, source, and browser identity match and fresh cookies are installed. Browser contexts remain isolated.
+  \item \emph{Shared-prefix execution.} Functional scenarios that have identical initial state, preceding actions, responses, and assertions can share an executed prefix; the retry variant may reuse the failed submission prefix when it is byte-identical. A mismatch or failure falls back to an isolated run. Browser and mutable Mock state are never shared across continuations.
+\end{itemize}
+These optimizations reduce repeated launches and setup but remain conditional. Their reports preserve prefix groups, reused assets, baseline checks, login scopes, and fallback reasons so that an observed speedup can be audited.
+
+\section{Checks and Bounded Model Assistance}
+
+\subsection{Deterministic checks}
+
+The single-page checker evaluates six primary properties on each observation: visible raw values such as \texttt{undefined}, \texttt{null}, \texttt{NaN}, or \texttt{Invalid Date}; clipped text without an ellipsis; overflowing text; a newly introduced page-level horizontal scrollbar; a substantial collapse in visible text relative to baseline; and a new uncaught script error. A request-library error that restates an injected network failure is reported separately as \texttt{request-error-uncaught} instead of being counted among the six. Task-impact and commit-evidence helpers add clues about redirects to login or 404 pages, request loops, and submitted writes; they are retained with the evidence rather than treated as facts.
+
+The relation checker compares states produced by known endpoint conditions. Five core relations ask whether failure looks identical to the successful baseline, whether failure looks identical to pending, whether failure looks identical to an empty list, whether pending looks identical to empty, and whether HTTP 403 looks identical to HTTP 500. Equality uses the same structure, text, time-observed messages, and pixels as state identity. A violated relation is a triage clue: semantically different conditions may legitimately be visually similar, and a missing message can produce a false relation candidate.
+
+Multi-step checks cover nine practice outcomes: duplicate notice, false success, silent failure, stale busy state, disabled retry, lost draft, cancel leakage, duplicate write, and stale list. Each check requires a matching normal control and enough completed requests and observation time. Missing evidence is recorded as inconclusive rather than a pass. Boundary clues such as an operation that changes the page without a corresponding request, or a request without a visible consequence, remain available to the reviewer even when no general rule fires.
+
+\subsection{Two model roles}
+
+The model is used in two narrow roles. In \texttt{propose}, it receives only source contexts for content blocks that the deterministic passes have not shown, including nearby template code, display condition, relevant response fields, attempted paths, and an unconfirmed trigger. It returns a bounded response mutation or action plan in the same candidate format used by the runtime. A proposal that adds a field absent from the recording is marked \texttt{addedFields}. The browser, not the model, decides whether the target block appeared.
+
+In \texttt{review}, the model receives selected frozen states with their cause, normal-page context, program findings, screenshots, and frozen HTML. It answers a fixed set of twenty usability rules covering task context, discoverability, hierarchy, layout, terminology, data readability, input, feedback, recovery, consistency, accessibility, confirmation, efficiency, traceability, and boundary states \cite{nielsen1994heuristics,wcag22}. Each result records whether a rule was applicable, a finding, or insufficiently supported. The review queue validates the result format and required evidence and rejects results that cite unavailable screenshots.
+
+Packet construction is compacted by grouping compatible states within a batch and removing duplicate context while preserving the transition from a normal or earlier state. A \texttt{--review-cache-key} allows reuse only for an identical packet and model configuration. The model cannot launch the browser, change product code, bypass result validation, or promote a candidate to a verified defect. Its output is a review clue. This is the same division used during the pipeline: deterministic code owns construction and measurement; a person owns final interpretation.
+
+\section{Evaluation}
+
+\subsection{Subjects and configuration}
+
+The subjects are seven open-source Vue administration systems: v3-admin-vite, vue-manage-system, vue-element-admin, vue-pure-admin, vben-v2, vue-admin-better, and vue3-element-admin. Together they cover Vue 2 and Vue 3, JavaScript and TypeScript, and Element UI, Element Plus, and Ant Design Vue. We selected 27 routes containing lists, forms, dialogs, permission-dependent controls, and table actions. These repositories expose common enterprise frontend structures, but they are a convenience sample rather than a deployment in an industrial partner system.
+
+We evaluate two settings that answer different questions. First, the current program path runs on the 27 routes with the model disabled, eight parallel jobs, full-depth execution enabled, and the implemented risk scheduler and validated reuse active. This run has no external baseline or module ablation; it reports operational yield and cost. Second, a fixed collection of 111 frozen review packets, comprising 27 normal pages and 84 selected abnormal states, is processed through the compact review path with one model and inference configuration. Reference matching uses 66 manually fixed behavior groups, of which 23 are marked high risk. We do not present either setting as a general recall estimate for all reachable states.
+
+\subsection{RQ1: Current program path}
+
+Table~\ref{tab:program} reports the program-only run on 27 routes. The aggregate runtime was 4,794.0 seconds and the slowest route took 356.6 seconds. Excluding normal pages, the run formed 1,208 breadth states. It reached 90 of 96 identified functions and tested 34 dependency edges. Thirty-nine attempted actions produced recorded action errors; these are failed attempts, not completed checks or passes. Against the 66 fixed reference groups, strict program evidence matched 39 groups, including 17 of the 23 high-risk groups.
+
+\begin{table}[t]
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.68\linewidth}r@{}}
+\toprule
+Program-mode metric & Value \\
+\midrule
+Routes evaluated & 27 \\
+Aggregate runtime (s) & 4,794.0 \\
+Slowest route (s) & 356.6 \\
+Breadth states, excluding normal pages & 1,208 \\
+Reached functions / identified functions & 90 / 96 \\
+Tested dependency edges & 34 \\
+Recorded action errors & 39 \\
+Strict reference groups matched / 66 & 39 \\
+High-risk reference groups matched / 23 & 17 \\
+\bottomrule
+\end{tabular}
+\caption{Current program-mode evaluation on 27 routes with the model disabled. Reference matches require strict program evidence; action errors are retained and are not counted as passes.}
+\label{tab:program}
+\end{table}
+
+Two observations qualify these figures. Functional reach and dependency-edge tests measure what the modeled graph can exercise, not how many unique defects exist. Reference matching is stricter: a group counts only when the current scene, controls, assertions, and required evidence align with the fixed reference. Unmatched groups can reflect a missing fixture, an unresolved UI contract, a stopped exploration path, or an actual coverage gap. The result is useful as operational evidence and concrete diagnostic material, not as a precision estimate.
+
+\subsection{RQ2: Fixed-packet compact review}
+
+The fixed review collection contains 111 packets: 27 normal pages and 84 selected abnormal states. Each packet still has its own cause, action history, screenshots, frozen evidence, and rule answers. Compact organization lets packets from the same page share repeated instructions and an identical normal context, while transition-specific causes and evidence remain separate. The review path used 27 batches, 551.11 seconds, and 697,496 tokens. Combined program-and-model evidence matched 61 of the 66 fixed reference groups and 23 of the 23 high-risk groups; the output directly described the high-risk interface consequence for 18 of 23 groups.
+
+\begin{table}[t]
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.68\linewidth}r@{}}
+\toprule
+Compact review metric & Value \\
+\midrule
+Fixed review packets & 111 \\
+Review batches & 27 \\
+Review runtime (s) & 551.11 \\
+Total tokens & 697,496 \\
+Combined reference groups matched / 66 & 61 \\
+Combined high-risk groups matched / 23 & 23 \\
+Direct high-risk consequence descriptions / 23 & 18 \\
+\bottomrule
+\end{tabular}
+\caption{Compact review path on a fixed collection of 111 frozen packets (27 normal pages and 84 selected abnormal states). Hits are against the associated fixed reference set, not an end-to-end recall estimate.}
+\label{tab:compact}
+\end{table}
+
+These figures characterize one frozen collection and one model configuration. They show that compact packets can preserve per-transition evidence while reducing batch and token cost, but they do not establish a causal gain over another packet format because no matched comparison arm is reported. The packet set was selected, the 66 groups are small, and the review was not repeated across models or annotators. A high-risk hit also does not imply that every such issue is confirmed: it remains a candidate until human review.
+
+\subsection{What the evidence supports}
+
+The evaluation supports a bounded engineering claim. The current implementation connects Vue source models, 27-route program execution, trace evidence, deterministic checks, and a compact review path into one inspectable workflow. The program run exercises 90 functions and 34 dependency edges under a finite budget; the compact path processes 111 frozen packets with 27 batches and 697,496 tokens. The results do not establish exhaustive state coverage, production reachability, autonomous defect confirmation, or superiority over manual review, crawler-based exploration, or browser agents under matched budgets. We therefore treat the contribution as an operational system and an evidence method, with limits reported alongside the observed yields.
+
+\section{Threats to Validity}
+
+\paragraph{Construct validity.}
+Controlled replay states are not backend-valid states. Field nulls, long strings, large numbers, empty arrays, and status codes are derived from recorded responses and shape rules. Emptying an array also zeroes nearby total or count fields, but the pipeline does not consult backend schemas or invariants. A model proposal may add an unobserved field under an existing object, marked as \texttt{addedFields}. Human reproduction checks frontend behavior, not whether the backend could produce the fixture. State identity is operational: equal DOM, text, messages, and pixels do not imply equal semantics or causes.
+
+\paragraph{Internal validity.}
+The 27-route program run reports operational counts but has no independent human validity labels. The fixed-packet review uses selected frozen material, one model, and one inference configuration; its reference matches are not blind ratings and have no inter-rater agreement. Neither setting isolates the contribution of a single subsystem, and both are sensitive to route selection, fixture construction, browser timing, and scheduler order. A recorded action error or a skipped scenario is retained, but a reviewer can still misclassify a boundary case or a legitimate business rejection.
+
+\paragraph{External validity.}
+The subjects are seven open-source Vue administration applications. The work does not include a proprietary codebase, server-side rendering, mobile-first applications, React or Angular, GraphQL-heavy workflows, or multi-service enterprise systems. Several inventory and overlay patterns rely on Vue SFC syntax and common component-library conventions. The state numbers, reference matches, and review costs should transfer as feasibility evidence for similar management applications, not as general web-application performance.
+
+\paragraph{Conclusion validity.}
+The pipeline is bounded by configured routes, depths, links, and time budgets. A skipped field variant, a stopped click graph, an opaque handler, a capped follow-up, or an action error is not a pass. There is no external baseline, module ablation, or estimate of recall over all reachable states or unique production defects. Reference groups can be missed by fixtures or evidence gates rather than by the underlying rule alone. Model outputs depend on model configuration and packet contents, while heuristics can miss transient or intermediate behavior.
+
+\section{Lessons for Industry Adoption}
+
+Temporal evidence is part of the state, not metadata around it. A toast, validation message, loading indicator, debounce window, or retry can distinguish a failed request from an empty result and then disappear before a settled screenshot is taken. The implementation therefore records request outcomes, message and route events, content-block transitions, and step checkpoints together with the final DOM, layout, screenshot, and frozen HTML. A settled image remains useful for visual review, but it cannot be the whole state object.
+
+Source models should decide what is worth attempting, while the browser decides what happened. Content blocks, field links, and click estimates provide hypotheses for action and mutation; they do not prove visibility. Blank-page, request-error, relation, and usability rules also need route, task, and expected control-flow context. Keeping request-library errors separate and requiring a matching normal control for multi-step assertions narrows the claim to an observed paired difference.
+
+Cost control works only when reuse can be invalidated. Reuse validated preparation, share only identical prefixes, advance virtual time, avoid redundant static downloads, protect a control and its variant as a group, and stop repeated invalid work. Each optimization needs a fallback and an audit record. Reuse without source, configuration, session, and evidence checks makes an artifact easier to generate and harder to trust.
+
+The handoff unit matters. A compact packet that keeps a normal context, an abnormal state, its cause, actions, screenshots, and program findings gives a reviewer a coherent question. A model walkthrough is useful only when it receives that fixed evidence and cannot launch the browser or promote its answer. Human reproduction remains necessary, and a candidate should stay a candidate until that step is complete. The main adoption cost is configuration and adapter work: route-to-file mapping, login, API identification, component-library conventions, and fixtures that the test service permits.
+
+\section{Related Work}
+
+State-based web testing and crawling supply the foundation for treating interaction as transitions rather than page loads. Crawljax infers state changes in AJAX interfaces \cite{mesbah2008crawling,mesbah2012crawling}, state-based AJAX testing derives sequences from user-visible behavior \cite{marchetto2008state}, and invariant-based testing checks interface properties across states \cite{mesbah2009invariant}. \texttt{webDetector} differs in constructing review states primarily from recorded responses plus source-derived obligations, preserving the controlled cause, and freezing artifacts for offline inspection. Its click and functional graphs are bounded construction plans, not a general crawler or reachability proof.
+
+Task-driven browser agents and web benchmarks show how language models can complete multi-step goals and how agents behave in realistic web environments \cite{stafeev2025yura,zhou2024webarena,deng2023mind2web,zheng2024seeact}. Their primary objective is autonomous task completion or agent evaluation. Our model use is narrower: propose a plan for a residual source block that the browser then executes, or inspect a frozen state packet whose cause and program findings are already fixed. This separation makes model output auditable but limits discovery to what the deterministic pipeline exposes or the model proposes from a small packet.
+
+Framework-aware static analysis provides the source facts used for planning. TranSPArent abstracts single-page-application frameworks for taint-style vulnerability detection \cite{transparent2026}. Our implementation also relies on compiler and language-service APIs \cite{vuecompiler,babel,typescript,vuelang}, but its goal is interaction review rather than vulnerability analysis. It tracks visible blocks, operations, response-derived values, props, events, and conditions, and explicitly leaves unsupported handlers opaque.
+
+Record/replay, request interception, and browser automation are established engineering mechanisms \cite{playwright}. The oracle problem explains why execution alone is insufficient \cite{barr2015oracle}; our checks cover only measurable page properties, known endpoint relations, and paired task outcomes. Visual regression research documents the fragility and maintenance cost of GUI oracles \cite{alegroth2015visual,alegroth2016maintenance}. Combining normalized structure, text, messages, and pixels reduces dependence on one modality, while the evaluation still treats temporal and state-equivalence evidence as a bounded observation.
+
+Heuristic evaluation and accessibility guidance provide a vocabulary for judging usability \cite{nielsen1994heuristics,wcag22}. We use established rules rather than introduce a new heuristic inventory; the contribution lies in binding a usability question to a controlled replay packet that carries a cause, actions, normal context, screenshots, and deterministic observations. The model's twenty-rule walkthrough is useful when applied to that packet and remains subject to manual confirmation.
+
+\section{Conclusion}
+
+Interaction review needs an artifact that a reviewer and developer can inspect together: what was controlled, what the real frontend displayed, what the browser checked, and what remains uncertain. \texttt{webDetector} implements this idea for Vue administration applications by combining source-derived content and functional obligations, bounded static relation prediction, executable normal and abnormal scenarios, isolated replay with write mocks, product-native form submission, risk-aware scheduling, validated reuse, deterministic checks, and two narrow model roles.
+
+The evaluation establishes that \texttt{webDetector} can construct replayable review material from Vue source and responses, while also exposing where the evidence chain remains incomplete. In the program-only run, 27 routes produced 1,208 breadth states, reached 90 of 96 identified functions, tested 34 dependency edges, and matched 39 of 66 fixed reference groups. On 111 frozen packets, compact review used 27 batches, 551.11 seconds, and 697,496 tokens, matching 61 reference groups with combined program-and-model evidence. These finite results do not prove exhaustive coverage, production reachability, or autonomous defect confirmation. The next engineering step is to evaluate the current pipeline with an external baseline, repeated runs, independent human raters, and module-level ablations. For industry use, that evidence quality matters more than adding another open-ended agent.
+
+\balance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
