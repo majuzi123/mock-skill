@@ -290,19 +290,34 @@ def assess(plan, rows, stable):
         row = rows.get("transition:" + plan[arm])
         if not row or not row.get("trace"):
             return "inconclusive", f"{arm}: incomplete action (missing trace)"
+        trace = row["trace"]
+        traces[arm] = trace
         if row.get("actionErrors"):
             failures = row.get("actionFailures") or []
             if failures:
                 first = failures[0]
-                detail = f"[{first.get('code') or first.get('kind')}] {first.get('detail') or ''}".strip()
+                code = first.get("code") or first.get("kind") or "action-failed"
+                detail = f"[{code}] {first.get('detail') or ''}".strip()
+                step = first.get("step")
+                step_text = f" at step {step + 1}" if isinstance(step, int) and step >= 0 else ""
+                if first.get("category") == "action-failure" and re.search(
+                        r"missing (?:dialog text|draft) field|missing local query input", str(detail), re.I):
+                    return "inconclusive", f"{arm}: plan precondition unavailable: {detail}{step_text}"
+                if first.get("category") == "action-failure" and code in {"selector-hidden", "selector-missing"}:
+                    pending = [r for r in trace.get("requests", []) if r.get("via") == "background-pending"
+                               and isinstance(r.get("step"), int) and r["step"] >= 0
+                               and (not isinstance(step, int) or r["step"] <= step)]
+                    if pending:
+                        background = pending[0]
+                        return "inconclusive", (
+                            f"{arm}: background request has no recorded response: {background.get('key')} "
+                            f"at step {background['step'] + 1}; target control was not reached")
             else:
                 detail = str(row["actionErrors"][0])[:180]
             return "inconclusive", f"{arm}: incomplete action {detail}".strip()
         if row.get("skippedActions"):
             detail = row["skippedActions"][0].get("reason") or "skipped"
             return "inconclusive", f"{arm}: incomplete action (skipped: {detail})"
-        trace = row["trace"]
-        traces[arm] = trace
         late = arm == "probe" and plan["mode"] == "late"
         if trace["blocked"] or trace["unused"]:
             records = trace["blocked"] or trace["unused"]
@@ -529,6 +544,8 @@ def inconclusive_category(reason):
         return "unstable_baseline"
     if "missing step image" in text or "missing image" in text:
         return "missing_screenshot"
+    if "plan precondition" in text:
+        return "plan_precondition"
     if "incomplete action" in text or "left its starting page" in text:
         return "incomplete_action"
     if "no recorded successful" in text or "no successful json" in text:

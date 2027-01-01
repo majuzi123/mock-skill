@@ -919,6 +919,32 @@ def test_step_evidence_only_reuses_complete_normal_recording(skill_root, tmp_pat
         assert any(r.get("via") == "recorded-failure" for r in trace["requests"]) == offline
 
 
+def test_step_evidence_keeps_trace_without_freezing_optional_html(skill_root, tmp_path, site, monkeypatch):
+    base, writes = site
+    route = "/incomplete.html"
+    monkeypatch.setitem(PAGES, route, """
+      <button id="go">Go</button><div id="state">opened</div>
+      <script>go.onclick = () => state.textContent = 'changed';</script>""")
+    endpoint = "GET /api/items"
+    step = dict(function="go", outcome="selected", respond=[dict(endpoint=endpoint, required=True)],
+                checks=[dict(selector="#state", visible=True)])
+    case = dict(source="function", id="incomplete", scenario=dict(steps=[step]),
+                actions=[dict(begin=0), dict(click="#go"), dict(checkpoint=0)])
+    cfg, candidates, out = tmp_path / "cfg.json", tmp_path / "input.json", tmp_path / "out"
+    cfg.write_text(json.dumps(dict(base=base, settle=300)))
+    candidates.write_text(json.dumps({route: [case]}))
+    subprocess.run(["node", "tools/explore.js", "--config", cfg, "--pages", route,
+                    "--fast", "--no-checklist", "--step-evidence", "--out", out,
+                    "--candidates", candidates], cwd=skill_root, check=True, capture_output=True)
+    report, = json.loads((out / "report.json").read_text())
+    row = report["candidates"][0]
+    assert row["outcome"] == "new:c01" and row["trace"]["unused"] == [
+        dict(step=0, endpoint=endpoint, reason="target request not observed at step 1")]
+    assert not (out / "incomplete_html" / "c01.html").exists()
+    assert json.loads((out / "performance.json").read_text())["omittedSnapshots"] == 1
+    assert writes == []
+
+
 def test_mock_creation_fills_only_empty_required_choice_groups(skill_root, tmp_path, site, monkeypatch):
     base, writes = site
     route = '/choice.html'

@@ -106,6 +106,36 @@ function originOf(root, file, names, opts = {}) {
       else if (reKey.test(l) && propBlock && i + 1 - propBlock < 40 && !sites.some((s) => s.kind === 'prop')) sites.push({ line: i + 1, kind: 'prop', cap: 3 });
       else if (reKey.test(l) && (!isVue || sites.filter((s) => s.kind === 'key').length < 2)) sites.push({ line: i + 1, kind: 'key', cap: isVue ? 2 : 6 }); // data() of the Options API, state of a store
     });
+    // Vue's two-way bindings assign the variable too. They are not in the script, so without this pass a
+    // checkbox such as v-model="showReviewer" looks like a state that is never assigned and the target packet
+    // encourages the model to skip a perfectly reachable branch.
+    if (isVue) {
+      const binding = /v-model(?:[:.][\w-]+)*\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+      let script = false;
+      const seenTemplate = new Set();
+      for (let i = 0; i < lines.length; i += 1) {
+        if (/<script\b/.test(lines[i])) { script = true; continue; }
+        if (/<\/script\s*>/.test(lines[i])) { script = false; continue; }
+        if (script || !/v-model(?:[:.]|[\s=])/.test(lines[i])) continue;
+        const joined = lines.slice(i, Math.min(lines.length, i + 6)).join('\n');
+        let m;
+        binding.lastIndex = 0;
+        while ((m = binding.exec(joined))) {
+          const expr = m[1] || m[2] || m[3] || '';
+          if (m.index > lines[i].length || seenTemplate.has(i)) continue;
+          if (!(expr.match(/[A-Za-z_$][\w$]*/g) || []).includes(name)) continue;
+          let end = i;
+          let open = lines[i].slice(m.index);
+          while (end < Math.min(lines.length - 1, i + 7) && !/>/.test(open)) { end += 1; open += `\n${lines[end]}`; }
+          if (!/\/>\s*$/.test(open.trim())) {
+            const label = lines[end + 1] || '';
+            if (label.trim() && !/^<\//.test(label.trim())) end += 1;
+          }
+          if (give(f, i + 1, end + 1, `${why}; v-model two-way binding here`)) seenTemplate.add(i);
+          break;
+        }
+      }
+    }
     const imports = R.importsOf(f);
     let n1 = 0;
     for (const s of sites) {

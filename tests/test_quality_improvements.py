@@ -15,7 +15,7 @@ from pathlib import Path
 from PIL import Image
 
 from scripts._lib import load_json, write_json
-from scripts.proposal_audit import audit, audit_many, prepare_supplement
+from scripts.proposal_audit import audit, audit_many, prepare_supplement, supplement_allowed_targets
 from scripts.quality_metrics import collect as collect_quality
 from scripts.state_sequences import assess, compile_cases, experiments, graph_from_run, summarize
 from scripts.review_queue import validate as validate_review
@@ -485,6 +485,67 @@ def test_supplement_round_is_bounded_deduplicated_and_merged_into_ledger(tmp_pat
     assert ledger["targets"][0]["status"] == "content-hit"
     assert ledger["metrics"]["propose_candidates"] == 2
     assert ledger["metrics"]["propose_executed"] == 2
+
+
+def test_supplement_selection_prioritizes_fixable_failures_over_model_skips():
+    remaining = {"/page": ["u82", "u119", "u107", "u631"]}
+    ledger = [
+        dict(route="/page", target="u82", status="model-skipped", reason="static prop"),
+        dict(route="/page", target="u119", status="proposal-invalid", reason="selector-missing: no button"),
+        dict(route="/page", target="u107", status="executed-not-hit"),
+        dict(route="/page", target="u631", status="proposal-invalid", reason="ambiguous-selector: matched 2 visible elements"),
+    ]
+    selected = supplement_allowed_targets(remaining, ledger, 3)
+    assert selected == {"/page": {"u631", "u107", "u119"}}
+
+
+def test_display_contents_and_component_child_are_traceable_content_hits(tmp_path):
+    route = "/content.html"
+    markup = """<!doctype html>
+    <div data-u="u1" style="display:contents"><span>Visible child</span></div>
+    <button id="open" onclick="document.querySelector('#slot').innerHTML='<div data-u=&quot;w2&quot;>Dialog body</div>'">Open</button>
+    <div id="slot"></div>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(markup.encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        cfg = tmp_path / "config.json"
+        write_json(cfg, dict(base=base, settle=150))
+        inventory = tmp_path / "inventory.json"
+        write_json(inventory, dict(units=[
+            dict(id="u1", tag="div", file="src/Page.vue", kind="branch", observable="marker"),
+            dict(id="w2", tag="div", file="src/components/DemoDialog.vue", kind="overlay", observable="marker"),
+            dict(id="w3", tag="DemoDialog", file="src/Page.vue", kind="overlay", observable="marker"),
+        ]))
+        candidates = tmp_path / "candidates.json"
+        write_json(candidates, {route: [
+            dict(id="open-dialog", source="llm", target="w3", actions=[dict(click="#open")]),
+        ]})
+        out = tmp_path / "out"
+        subprocess.run(["node", "tools/explore.js", "--config", cfg, "--pages", route,
+                        "--out", out, "--fast", "--no-freeze", "--no-checklist",
+                        "--inventory", inventory, "--candidates", candidates],
+                       cwd=ROOT, check=True, capture_output=True)
+        page = load_json(out / "report.json")[0]
+        assert "u1" in page["baselineUnits"]
+        row = next(c for c in page["candidates"] if c["id"] == "llm:open-dialog")
+        assert row["targetReached"] is True
+        assert row["targetVisible"] == ["w3"]
+        assert row["targetEvidence"]["w3"]["via"] == "component-child"
+        assert row["targetEvidence"]["w3"]["witness"] == "w2"
+    finally:
+        server.shutdown()
 
 
 def test_quality_metrics_deduplicate_breadth_and_depth_root_causes(tmp_path):

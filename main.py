@@ -519,22 +519,8 @@ class Pipeline:
                 low_pages.add(route)
                 remaining[route] = missed
 
-        allowed_targets: dict[str, set[str]] = {}
-        if budget and low_pages:
-            cursor = {route: 0 for route in remaining}
-            while sum(len(values) for values in allowed_targets.values()) < budget:
-                progressed = False
-                for route in sorted(remaining):
-                    index = cursor[route]
-                    if index >= len(remaining[route]):
-                        continue
-                    allowed_targets.setdefault(route, set()).add(remaining[route][index])
-                    cursor[route] += 1
-                    progressed = True
-                    if sum(len(values) for values in allowed_targets.values()) >= budget:
-                        break
-                if not progressed:
-                    break
+        allowed_targets = (proposal_audit.supplement_allowed_targets(remaining, ledger["targets"], budget)
+                           if budget and low_pages else {})
 
         supplement_meta = None
         if allowed_targets and not getattr(self.args, "skip_llm", False):

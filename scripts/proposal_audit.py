@@ -83,6 +83,61 @@ def choose_status(outcomes: list[tuple[str, str | None]]) -> tuple[str, str | No
     return status, details[0] if details else None
 
 
+def supplement_priority(row: dict | None, target: str) -> tuple[int, int, str]:
+    """Order fixable second-round work before targets the first round already called unreachable."""
+    row = row or {}
+    status = str(row.get("status") or "no-proposal")
+    details = " ".join(
+        str(value or "")
+        for value in (
+            row.get("reason"),
+            *[item.get("reason") for item in row.get("candidateStatuses") or [] if isinstance(item, dict)],
+        )
+    ).lower()
+    if status == "proposal-invalid" and any(word in details for word in ("ambiguous", "matched 2", "matched [2-9]")):
+        rank = 0
+    elif status == "executed-not-hit":
+        rank = 1
+    elif status == "proposal-invalid":
+        rank = 2
+    elif status == "operation-restricted":
+        rank = 3
+    elif status in {"proposal-rejected", "not-executed", "not-executed-budget"}:
+        rank = 4
+    elif status in {"model-skipped", "no-proposal"}:
+        rank = 5
+    else:
+        rank = 6
+    number = int(re.search(r"\d+", str(target)).group()) if re.search(r"\d+", str(target)) else 10**9
+    return rank, number, str(target)
+
+
+def supplement_allowed_targets(remaining: dict[str, list[str]], ledger_rows: list[dict],
+                                budget: int) -> dict[str, set[str]]:
+    """Choose a bounded, route-fair second round, prioritizing failures that a new action can actually fix."""
+    by_key = {(row.get("route"), row.get("target")): row for row in ledger_rows if isinstance(row, dict)}
+    queues = {
+        route: sorted(set(targets), key=lambda target: supplement_priority(by_key.get((route, target)), target))
+        for route, targets in remaining.items() if targets
+    }
+    allowed: dict[str, set[str]] = {}
+    cursor = {route: 0 for route in queues}
+    while sum(len(values) for values in allowed.values()) < max(0, budget):
+        progressed = False
+        for route in sorted(queues):
+            index = cursor[route]
+            if index >= len(queues[route]):
+                continue
+            allowed.setdefault(route, set()).add(queues[route][index])
+            cursor[route] += 1
+            progressed = True
+            if sum(len(values) for values in allowed.values()) >= max(0, budget):
+                break
+        if not progressed:
+            break
+    return allowed
+
+
 def execution_shape(candidate: dict) -> str:
     """Identify the actual browser work while ignoring labels and target claims."""
     shape = {
