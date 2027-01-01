@@ -1,0 +1,159 @@
+\chapter{问题定义与总体框架}
+\label{chap:model}
+
+本章把论文中的对象、因果关系、执行产物和评价指标统一在同一组定义下。与直接按工程模块展开不同，先形式化“源码可能包含什么—如何把可能状态编译成场景—运行后得到什么证据—如何在预算内选择审查对象”，可以避免后续章节混用内容块、候选、状态和缺陷等概念。
+
+\section{形式化对象}
+
+\subsection{项目、页面与内容块}
+
+设待测 Vue 项目为 $A$，配置得到的页面集合为 $\mathcal{P}=\{p_1,\ldots,p_n\}$。每个页面 $p$ 由路由配置、入口组件和导入闭包确定其相关源码文件集合 $F(p)$。本文以“内容块”作为源码可见性分析的适中粒度。
+
+定义 3.1（内容块） 内容块 $b$ 是源码中可能产生可见界面差异或确定性反馈的一段结构，形式化表示为
+\begin{equation}
+  b=(id,\ file,\ loc,\ \kappa,\ \phi,\ O,\ parent,\ text),
+  \label{eq:block}
+\end{equation}
+其中 $id$ 为稳定编号，$file$ 与 $loc$ 为源文件及起止行号；$\kappa$ 表示块类型，取值为条件元素、浮层、标签页或脚本消息；$\phi$ 为显示条件；$O$ 为可用的运行时可观察方式，其元素来自 \textit{marker}、\textit{text} 与 \textit{none}；$parent$ 为外层块集合；$text$ 为可匹配的固定文本或消息模式。项目级内容块全集记为 $\mathcal{B}(A)$，页面 $p$ 相关内容块集合记为 $B(p)\subseteq\mathcal{B}(A)$。
+
+内容块不是状态，也不是缺陷。它只描述“源码可能让一段内容出现”，并不保证存在满足条件的数据、权限或交互，不保证前端实际渲染，也不保证该分支在当前业务中应被触发。嵌套块分别计数并保留父子关系，以便区分“容器出现”和“容器内部条件出现”。
+
+\subsection{功能与依赖边}
+
+为表示同页多步交互，设页面 $p$ 的功能集合为 $\mathcal{F}(p)$。功能既包括用户可触发的动作，也包括动作所驱动的查询、提交、删除、导航和状态恢复。
+
+定义 3.2（页面功能） 页面功能 $f\in\mathcal{F}(p)$ 表示为
+\begin{equation}
+  f=(id,\ entry,\ pre,\ \alpha,\ \rho,\ \epsilon,\ U_f),
+  \label{eq:function}
+\end{equation}
+其中 $entry$ 是模板中的按钮、输入或组件事件入口，$pre$ 是静态估计的前置条件，$\alpha$ 是动作语义，$\rho$ 是动作可能触发的接口或局部状态改变，$\epsilon$ 是可见效果或副作用集合，$U_f\subseteq B(p)$ 是与该功能关联的内容块。静态分析无法确定的值统一记作 $\bot$（未知），不把未知当作不存在。
+
+定义 3.3（功能依赖图） 页面功能依赖图为有向标注图 $G(p)=(N,E)$，其中 $N=\mathcal{F}(p)\cup B(p)\cup\mathcal{R}(p)$，$\mathcal{R}(p)$ 为接口资源节点；边 $e=(u,v,\tau)$ 的标签 $\tau$ 取自以下关系：
+\begin{itemize}
+  \item 共享关系 $\tau=\mathrm{shared}$：两个功能读写同一表单、记录或页面状态；
+  \item 启用/禁用关系 $\tau=\mathrm{enable}$：一个功能的对象存在性、状态或权限影响另一个功能是否可用；
+  \item 影响关系 $\tau=\mathrm{affect}$：一个查询、筛选或写操作改变另一个功能读取的数据；
+  \item 恢复关系 $\tau=\mathrm{restore}$：取消、返回或失败重试需要恢复先前的表单或局部状态；
+  \item 并发关系 $\tau=\mathrm{concurrent}$：多个请求或操作可能改变同一可见数据，且响应顺序可能影响结果；
+  \item 触发关系 $\tau=\mathrm{trigger}$：按钮或事件在满足 $pre$ 时使指定内容块或资源发生变化。
+\end{itemize}
+边的来源可以是模板嵌套、数据声明、接口字段、组件属性、语言服务解析或运行观测。静态边表示假设，只有经过受控场景执行并满足断言后才能标记为已验证。
+
+\subsection{底稿、变异与场景}
+
+定义 3.4（回放底稿） 正常访问页面 $p$ 时，排除静态资源后记录到的接口响应集合记为底稿
+\begin{equation}
+  S(p)=\{(e_k,r_k)\mid k=1,\ldots,m\},
+  \label{eq:snapshot}
+\end{equation}
+其中 $e_k$ 包含请求方法、规范化路径和必要的查询标识，$r_k$ 包含状态码、内容类型和响应体。底稿只描述一次可重复的输入基线，不表示后端约束或真实生产状态。
+
+定义 3.5（单点变异） 对目标接口 $e$ 的变异 $m=(e,\tau,\theta)$ 指定变异类型 $\tau$ 与参数 $\theta$。接口级变异包括挂起、指定错误或拒绝状态、空数组替换；字段级变异对响应中某个路径赋空值、长文本、极大数或扩展列表。一次渲染只施加一个目标变异，其余请求按底稿匹配回放；局部交互后续发出的请求由一个显式 Mock 字典应答。
+
+定义 3.6（功能场景） 功能场景是围绕一个功能依赖假设组织的动作、响应与期望，表示为
+\begin{equation}
+  \sigma=(h,\ g,\ \delta,\ \Pi,\ M,\ \omega,\ \Psi),
+  \label{eq:scenario}
+\end{equation}
+其中 $h$ 是待检验的语义假设，$g$ 是依赖图中的依据，$\delta\in\{\mathrm{normal},\mathrm{abnormal}\}$ 表示正常或异常对照，$\Pi$ 是动作步骤序列，$M$ 是接口 Mock，$\omega$ 是虚拟时钟操作，$\Psi$ 是逐步 UI 与运行断言。每个异常场景优先保留一条正常参照，使结果可按配对方式比较。
+
+\subsection{状态、轨迹与断言结果}
+
+定义 3.7（可审查的构造状态） 对页面路由 $r$，一次受控执行得到的可审查状态记为
+\begin{equation}
+  s=(r,\ \omega,\ c,\ A,\ V_s,\ O_s,\ F_s,\ \mathrm{tr}),
+  \label{eq:state}
+\end{equation}
+其中 $\omega$ 为该页的接口响应底稿，$c$ 为一项响应修改或为空，$A$ 为动作序列，受控成因记为 $\mathrm{cause}(s)=(c,A)$；$V_s\subseteq B(p)$ 为运行时观察到的内容块集合，$O_s=(\sigma_s,\sigma_t,\sigma_p)$ 是由可见 DOM 结构、完整页面文字和整页截图组成的归一化观察，$F_s$ 是冻结 HTML 与 PNG 产物，$\mathrm{tr}$ 是带步骤序号的请求、消息、输入值、可见性和异常轨迹。可审查性来自两点：成因可在同一底稿上重放，观察可在无后端时打开；它并不意味着 $(c,A)$ 能在生产环境出现。与基线等价的候选不单独计数，与已有状态等价的候选只把成因追加到已有状态。
+
+定义 3.8（观测等价） 两个状态 $s$ 和 $t$ 称为观测等价，记作 $s\equiv_\varepsilon t$，当且仅当结构指纹与归一化文字相同，且排除动态噪声矩形后的像素差异比例不超过配置阈值 $\varepsilon$。该关系是受阈值、字体渲染、动画和截图环境影响的经验等价，不是严格的语义等价。归并时，如果候选执行结果与已有状态等价，则只保留已有状态的视觉产物，并把候选编号追加到其成因列表；否则分配新状态编号。
+
+定义 3.9（执行结果） 对编译场景中的每条断言，运行器给出三类结果之一：
+\begin{equation}
+  y\in\{\mathbf{pass},\ \mathbf{candidate},\ \mathbf{inconclusive}\}.
+  \label{eq:outcome}
+\end{equation}
+\texttt{pass} 表示指定断言在当前回放或 Mock 轨迹上成立；\texttt{candidate} 表示观测到了与假设不一致的线索，但需结合源码、业务规格和人工复核确认；\texttt{inconclusive} 表示请求未命中、动作未完成、证据缺失或运行超时，不能当作通过。所有写请求仅在隔离回放或 Mock 环境中执行，任何结果都不构成生产可达性或真实数据库状态证明。
+
+\section{可观察性与覆盖}
+
+对内容块 $b$ 的可观察方式分为三类：带宿主元素的块可由运行时标记和布局信息判断，记作 \texttt{marker}；脚本提示可通过消息监听与文本模式匹配，记作 \texttt{text}；没有稳定宿主且未提供组件适配器的块记作 \texttt{none}，只列入人工核查清单。设某状态中程序观测到的块集合为
+\begin{equation}
+  V(s)=\{b\in B(p)\mid \mathrm{marker}(b)\land \mathrm{visible}(b,s)\}
+       \cup\{b\in B(p)\mid \mathrm{text}(b)\land \mathrm{matched}(b,s)\}.
+  \label{eq:visible}
+\end{equation}
+页面状态集合 $\mathcal{S}(p)$ 的累计可见块为 $V_p=\bigcup_{s\in\mathcal{S}(p)}V(s)$，因而页面零阶内容块覆盖率为
+\begin{equation}
+  \mathrm{Cov}_0(p)=\frac{|V_p|}{|B(p)|},\qquad
+  \mathrm{Cov}_0(\mathcal{P})=\frac{\sum_{p\in\mathcal{P}}|V_p|}{\sum_{p\in\mathcal{P}}|B(p)|}.
+  \label{eq:coverage}
+\end{equation}
+覆盖率只衡量“清单内有多少块被程序看到”。未显示集 $B(p)\setminus V_p$ 同时可能包含不可达分支、扫描误识别、缺少前置数据、需要未实现交互以及不可观察块，因此本文不把未覆盖直接解释为缺陷。除覆盖外，还记录状态数、功能覆盖、依赖边验证、动作错误、有效发现、误报与运行时间，避免以单一覆盖率替代全部质量判断。
+
+\section{研究问题}
+
+在上述定义下，本文研究的问题是：给定页面集合、源码、正常访问底稿和数量/时间预算，如何选择可执行变异与功能场景，使内容块覆盖、功能覆盖和有效候选发现尽可能提高，同时保留每条结果的因果关系、执行证据和不确定性。该问题同时包含组合选择、序列扩展和多目标平衡，难以求得全局最优；本文给出可计算的静态建模、场景编译、风险调度和证据校验流程。
+
+具体分解为四个研究问题：
+\begin{enumerate}
+  \item \textbf{RQ1（源码可枚举性）}：能否从 Vue 源码稳定建立内容块和页面功能模型，并把接口字段、组件关系与页面副作用关联到可复核的依赖图？
+  \item \textbf{RQ2（状态可构造性）}：底稿回放、单点变异和功能依赖场景能否在有限预算内构造常规主流程难以到达的状态，并在浏览器中确认静态假设？
+  \item \textbf{RQ3（审查可信性）}：程序检查、关系检查、自动 UX 断言和受限模型走查如何协同？证据校验与人工复核能把哪些问题识别为候选，误报又来自哪些环节？
+  \item \textbf{RQ4（代价与边界）}：风险调度、虚拟时钟、资源复用和批次压缩能降低多少工程成本？方法在跨框架、正式基线、生产确认和多人标注方面还存在哪些未完成实验？
+\end{enumerate}
+
+\section{总体框架与数据流}
+
+本文方法由五个阶段组成，各阶段产物单向推进，但运行结果可回流到模型与调度器，用于追加对照和复核，如图~\ref{fig:framework} 所示。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  x=1mm,y=1mm,
+  stage/.style={draw=black!45, line width=0.5pt, rounded corners=2pt,
+    align=center, font=\footnotesize, inner sep=3.5pt, minimum height=34mm,
+    text width=23.5mm},
+  plan/.style={stage, fill=blue!6},
+  run/.style={stage, fill=green!7},
+  rev/.style={stage, fill=orange!9},
+  arr/.style={-{Latex[length=2mm,width=1.4mm]}, draw=black!60, line width=.6pt},
+  darr/.style={arr,dashed}
+]
+\node[plan] (s1) at (-56,0) {\textbf{1 源码建模}\\[1.5pt]
+  SFC / AST\\语言服务\\字段数据流\\点击探针\\[1pt]
+  \scriptsize 输出：内容块\\功能图与副作用};
+\node[plan] (s2) at (-28,0) {\textbf{2 底稿与变异}\\[1.5pt]
+  正常访问底稿\\接口级变异\\字段级变异\\[1pt]
+  \scriptsize 输出：稳定基线\\广度候选};
+\node[plan] (s3) at (0,0) {\textbf{3 场景编译}\\[1.5pt]
+  共享 / 启停\\影响 / 并发\\R01--R09\\[1pt]
+  \scriptsize 输出：动作与 Mock\\时钟与断言};
+\node[run] (s4) at (28,0) {\textbf{4 受控执行}\\[1.5pt]
+  隔离上下文\\请求拦截\\虚拟时钟\\逐步轨迹\\[1pt]
+  \scriptsize 输出：状态 / 成因\\三类判定};
+\node[rev] (s5) at (56,0) {\textbf{5 证据审查}\\[1.5pt]
+  单页 / 关系\\自动 UX 检查\\紧凑审查包\\[1pt]
+  \scriptsize 输出：候选 / 跳过\\人工复核包};
+
+\draw[arr] (s1) -- (s2);
+\draw[arr] (s2) -- (s3);
+\draw[arr] (s3) -- (s4);
+\draw[arr] (s4) -- (s5);
+\draw[darr] (28,-17.5) -- (28,-26) -- (0,-26) -- (0,-17.5);
+\node[fill=white, inner sep=2pt, font=\small] at (14,-26) {运行证据回流：一层追测与补充对照};
+\end{tikzpicture}
+\caption{源码引导的状态构造与证据化审查总体数据流}
+\label{fig:framework}
+\end{figure}
+
+各阶段的输入输出关系可以概括为：源码阶段回答“可能存在什么”；底稿与变异阶段回答“在隔离环境中如何制造条件”；编译阶段回答“如何用有限动作和明确断言检验一个假设”；执行阶段回答“观察到什么”；审查阶段回答“这些观察能支持哪一级结论”。第 4 章和第 5 章分别展开前三个阶段，第 6 章给出阶段 5 的实现与实证。
+
+\section{设计原则与证据边界}
+
+该方法把源码视为结构和可能性的事实来源，页面是否真的显示仍以受控运行和截图为准，静态不可解析处保留为未知或 \texttt{opaque}。变异和交互尽量采用单因归因，复杂场景也必须显式记录其原始假设、动作链和 Mock，状态归并保留全部成因。所有写请求只在回放或 Mock 环境中执行，未命中的请求使场景变为证据不足，转发到真实服务不作为默认行为。模型输入和输出受结构化约束，每条结论必须对应规则、图片或执行证据，模型不是缺陷裁判。覆盖、误报、成本与未完成实验同时报告；候选线索不被表述为已确认缺陷，隔离构造也不被表述为生产可达性证明。
+
+\section{本章小结}
+
+本章形式化了内容块、功能、功能依赖图、回放底稿、单点变异、场景、状态、观测等价、断言结果和覆盖率，提出了带预算约束的状态构造与审查问题，并给出五个阶段的数据流和证据边界。后续章节将按对象与算法逐一展开：第 4 章建立源码模型，第 5 章给出语义路径与可执行场景的规划、编译、调度和复用方法，第 6 章介绍融合审查实现并进行实证分析。

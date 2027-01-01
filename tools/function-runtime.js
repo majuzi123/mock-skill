@@ -162,6 +162,10 @@ function replay(scenario, seeds) {
   const retryWindows = new Map();
   const edits = new Map();
   const { fixture, steps } = scenario;
+  // Requests to an endpoint used as experiment evidence are never converted
+  // into harmless background traffic just because a step omitted its rule.
+  const targetEndpoints = new Set(scenario.transition ? steps.flatMap((s) =>
+    (s.respond || []).filter((reply) => !reply.background).map((reply) => reply.endpoint)) : []);
   const probe = scenario.transition && (scenario.queryProbe || scenario.draftProbe || scenario.interrupt || scenario.pathProbe)
     ? require('./transition-probes').probes(scenario, seeds) : null;
   const counts = new Map();
@@ -249,6 +253,10 @@ function replay(scenario, seeds) {
     Object.assign(ev, { via: 'background-pending', status: 'pending', background: true, reason });
     backgroundRequests.push({ key: ev.key, step: ev.step, reason });
     return { pending: true, background: true, reason };
+  };
+  const unexpectedTarget = (ev, reason) => {
+    Object.assign(ev, { via: 'unexpected-target', status: 'pending', reason });
+    return { pending: true, reason };
   };
   function answer(key, body, query, recordedFailure = false) {
     const ev = { key, step };
@@ -384,6 +392,9 @@ function replay(scenario, seeds) {
         return { ...reply, body: { ...reply.body, [reply.recordKey]: { ...record } } };
       }
       return reply;
+    }
+    if (scenario.transition && step >= 0 && targetEndpoints.has(key)) {
+      return unexpectedTarget(ev, `target request occurred outside its planned step: ${key}`);
     }
     if (fixture && matches(fixture.list, key)) {
       ev.via = 'fixture';

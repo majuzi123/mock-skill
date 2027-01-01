@@ -43,29 +43,52 @@ def id_variants(value, source: str | None = None) -> set[str]:
     return variants
 
 
-def candidate_failure(cand: dict) -> tuple[str, str] | None:
+PROPOSAL_INVALID_CODES = {
+    "selector-missing", "selector-hidden", "selector-invalid",
+    "selector-ambiguous", "ambiguous-selector",
+}
+OPERATION_RESTRICTED_CODES = {
+    "stable-disabled", "loading-mask", "dialog-occluded", "button-disappeared",
+}
+
+
+def _failure_status(code: str) -> str:
+    if code in PROPOSAL_INVALID_CODES:
+        return "proposal-invalid"
+    if code in OPERATION_RESTRICTED_CODES:
+        return "operation-restricted"
+    return "action-failed"
+
+
+def candidate_failure_info(cand: dict) -> dict | None:
     failures = cand.get("actionFailures") or []
     if failures:
-        first = failures[0]
+        first = failures[0] if isinstance(failures[0], dict) else {}
         code = str(first.get("code") or first.get("kind") or "action-failed")
         detail = str(first.get("detail") or "").strip()
-        if code in {"selector-missing", "selector-invalid", "selector-hidden", "selector-ambiguous", "ambiguous-selector"}:
-            return "proposal-invalid", f"{code}: {detail}".strip(": ")
-        return "operation-restricted", f"{code}: {detail}".strip(": ")
+        status = _failure_status(code.lower())
+        return {"status": status, "reason": f"{code}: {detail}".strip(": "),
+                "code": code, "category": first.get("category"), "detail": detail}
     errors = cand.get("actionErrors") or []
     if errors:
         detail = str(errors[0])[:240]
-        code = re.search(r"\[([a-z][a-z0-9-]+)\]", detail, re.I)
-        if code and code.group(1).lower() in {"selector-missing", "selector-invalid", "selector-hidden", "selector-ambiguous", "ambiguous-selector"}:
-            return "proposal-invalid", detail
-        return "operation-restricted", detail
+        match = re.search(r"\[([a-z][a-z0-9-]+)\]", detail, re.I)
+        code = match.group(1) if match else "action-error"
+        return {"status": _failure_status(code.lower()), "reason": detail,
+                "code": code, "category": None, "detail": detail}
     return None
+
+
+def candidate_failure(cand: dict) -> tuple[str, str] | None:
+    info = candidate_failure_info(cand)
+    return (info["status"], info["reason"]) if info else None
 
 
 STATUS_PRIORITY = {
     "content-hit": 100,
     "executed-not-hit": 50,
     "operation-restricted": 40,
+    "action-failed": 35,
     "proposal-invalid": 30,
     "proposal-rejected": 25,
     "not-executed-budget": 20,
@@ -98,16 +121,18 @@ def supplement_priority(row: dict | None, target: str) -> tuple[int, int, str]:
         rank = 0
     elif status == "executed-not-hit":
         rank = 1
-    elif status == "proposal-invalid":
+    elif status == "action-failed":
         rank = 2
-    elif status == "operation-restricted":
+    elif status == "proposal-invalid":
         rank = 3
-    elif status in {"proposal-rejected", "not-executed", "not-executed-budget"}:
+    elif status == "operation-restricted":
         rank = 4
-    elif status in {"model-skipped", "no-proposal"}:
+    elif status in {"proposal-rejected", "not-executed", "not-executed-budget"}:
         rank = 5
-    else:
+    elif status in {"model-skipped", "no-proposal"}:
         rank = 6
+    else:
+        rank = 7
     number = int(re.search(r"\d+", str(target)).group()) if re.search(r"\d+", str(target)) else 10**9
     return rank, number, str(target)
 
@@ -282,6 +307,7 @@ def audit_many(targets_path: Path, candidates_paths: list[Path], skipped_paths: 
             total_targets += 1
             proposals = candidates_by_target.get((route, target), [])
             outcomes: list[tuple[str, str | None]] = []
+            failure_details: list[dict | None] = []
             if not proposals:
                 reason = skipped_reason(skipped_doc, route, target)
                 if reason:
@@ -290,7 +316,10 @@ def audit_many(targets_path: Path, candidates_paths: list[Path], skipped_paths: 
                 for cand in proposals:
                     reported = lookup(report_by_id, route, cand)
                     invalid = lookup(invalid_by_id, route, cand)
-                    failure = candidate_failure(reported) if reported else None
+                    failure_detail = candidate_failure_info(reported) if reported else None
+                    failure = ((failure_detail["status"], failure_detail["reason"])
+                               if failure_detail else None)
+                    failure_details.append(failure_detail)
                     if reported and failure is None and target_newly_visible(reported, target):
                         outcomes.append(("content-hit", None))
                     elif invalid:
@@ -311,8 +340,14 @@ def audit_many(targets_path: Path, candidates_paths: list[Path], skipped_paths: 
                 "route": route, "target": target, "status": status,
                 "reason": detail, "candidateIds": [c.get("id") for c in proposals],
                 "candidateStatuses": [
-                    {"candidateId": cand.get("_auditId"), "status": state, "reason": why}
-                    for cand, (state, why) in zip(proposals, outcomes)
+                    {
+                        "candidateId": cand.get("_auditId"), "status": state, "reason": why,
+                        **{
+                            key: value for key, value in (failure_detail or {}).items()
+                            if key in {"code", "category", "detail"}
+                        },
+                    }
+                    for cand, (state, why), failure_detail in zip(proposals, outcomes, failure_details)
                 ],
                 "targetReached": status == "content-hit",
             })

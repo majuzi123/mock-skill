@@ -12,6 +12,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from scripts._lib import load_json, write_json
@@ -63,6 +64,37 @@ def test_multi_request_transition_replays_background_seed_without_blocking():
     assert result["blocked"] == [] and result["unused"] == []
     assert result["requests"][1]["via"] == "seed" and result["requests"][1]["background"] is True
     assert result["background"][0]["reason"] == "recorded normal response"
+
+
+def test_transition_runtime_does_not_disguise_unplanned_target_as_background():
+    result = node(r"""
+      const {replay} = require('./tools/function-runtime');
+      const rt = replay({transition:true, steps:[
+        {respond:[{endpoint:'POST /api/save', required:true, pending:true}]},
+        {respond:[]}
+      ]}, new Map());
+      const page = {evaluate:async()=>{}};
+      (async()=>{
+        rt.answer('POST /api/save', {});
+        await rt.begin(page, 0);
+        rt.answer('POST /api/save', {});
+        await rt.begin(page, 1);
+        rt.answer('POST /api/save', {});
+        rt.answer('GET /api/options', {});
+        const trace = rt.trace();
+        console.log(JSON.stringify({requests:trace.requests,
+          background:trace.backgroundRequests || []}));
+      })();
+    """)
+    assert result["requests"][0]["step"] == -1
+    assert result["requests"][0]["via"] == "background-pending"
+    assert result["requests"][0]["background"] is True
+    assert result["requests"][2]["via"] == "unexpected-target"
+    assert result["requests"][2]["step"] == 1
+    assert not result["requests"][2].get("background")
+    assert result["requests"][3]["via"] == "background-pending"
+    assert result["requests"][3]["background"] is True
+    assert [row["key"] for row in result["background"]] == [KEY, BG]
 
 
 def test_compiled_transition_keeps_other_requests_as_explicit_background(tmp_path):
@@ -455,6 +487,51 @@ def test_proposal_ledger_distinguishes_rejected_and_operationally_restricted(tmp
     assert rows["u3"]["status"] == "executed-not-hit"
 
 
+def test_proposal_action_failures_keep_restriction_invalid_and_action_failed_separate(tmp_path):
+    failures = {
+        "u1": dict(code="stable-disabled", category="operation-restricted", detail="save stayed disabled"),
+        "u2": dict(code="loading-mask", category="operation-restricted", detail="loading mask covered save"),
+        "u3": dict(code="button-disappeared", category="operation-restricted", detail="save disappeared"),
+        "u4": dict(code="ambiguous-selector", category="action-failure", detail="matched two visible saves"),
+        "u5": dict(code="click-timeout", category="action-failure", detail="click timed out"),
+        "u6": dict(code="page-navigated", category="action-failure", detail="left the expected page"),
+        "u7": dict(code="action-failed", category="action-failure", detail="unexpected click error"),
+    }
+    targets = tmp_path / "targets.json"
+    write_json(targets, {"/page": dict(targets=[dict(target=target) for target in failures])})
+    candidates = tmp_path / "candidates.json"
+    write_json(candidates, {"/page": [
+        dict(id=f"cand-{target}", source="llm", target=target)
+        for target in failures
+    ]})
+    skipped = tmp_path / "skipped.json"
+    write_json(skipped, {"/page": []})
+    report = tmp_path / "report.json"
+    write_json(report, [dict(route="/page", invalid=[], states=[], candidates=[
+        dict(id=f"llm:cand-{target}", source="llm", target=target, units=[],
+             actionErrors=[f"[{failure['code']}] {failure['detail']}"],
+             actionFailures=[failure])
+        for target, failure in failures.items()
+    ])])
+
+    result = audit(targets, candidates, skipped, report)
+    rows = {row["target"]: row for row in result["targets"]}
+    expected = {
+        "u1": "operation-restricted", "u2": "operation-restricted", "u3": "operation-restricted",
+        "u4": "proposal-invalid", "u5": "action-failed", "u6": "action-failed", "u7": "action-failed",
+    }
+    assert {target: row["status"] for target, row in rows.items()} == expected
+    assert result["metrics"]["propose_action_failure_kinds"] == {
+        "action-failed": 3, "operation-restricted": 3, "proposal-invalid": 1,
+    }
+    for target, failure in failures.items():
+        status = rows[target]["candidateStatuses"][0]
+        assert status["code"] == failure["code"]
+        assert status["category"] == failure["category"]
+        assert status["detail"] == failure["detail"]
+        assert failure["detail"] in status["reason"]
+
+
 def test_supplement_round_is_bounded_deduplicated_and_merged_into_ledger(tmp_path):
     primary = {"/page": [dict(id="base", source="llm", target="u1", actions=[dict(click="#save")])]}
     extra = {"/page": [
@@ -497,6 +574,94 @@ def test_supplement_selection_prioritizes_fixable_failures_over_model_skips():
     ]
     selected = supplement_allowed_targets(remaining, ledger, 3)
     assert selected == {"/page": {"u631", "u107", "u119"}}
+
+
+def test_supplement_selection_gives_action_failures_their_own_priority():
+    remaining = {"/page": ["u631", "u500", "u119", "u600", "u82"]}
+    ledger = [
+        dict(route="/page", target="u631", status="proposal-invalid", reason="ambiguous-selector: matched 2 visible elements"),
+        dict(route="/page", target="u500", status="action-failed", reason="click-timeout: click timed out"),
+        dict(route="/page", target="u119", status="proposal-invalid", reason="selector-missing: no button"),
+        dict(route="/page", target="u600", status="operation-restricted", reason="stable-disabled: save disabled"),
+        dict(route="/page", target="u82", status="model-skipped", reason="static prop"),
+    ]
+    assert supplement_allowed_targets(remaining, ledger, 3) == {
+        "/page": {"u631", "u500", "u119"},
+    }
+
+
+def proposal_pipeline(tmp_path, *, budget: int, skip_llm: bool):
+    from main import Pipeline
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/Page.vue").write_text("<template><div /></template>", encoding="utf-8")
+    config = tmp_path / "project.json"
+    write_json(config, dict(root=".", base="http://127.0.0.1:9", pages={"/page": "src/Page.vue"}))
+    args = Namespace(command="run", config=config, out=tmp_path / "out", node_modules=None,
+                     force=False, propose_supplement_budget=budget, skip_llm=skip_llm)
+    pipe = Pipeline(args)
+    write_json(pipe.targets, {"/page": dict(targets=[dict(target="u1")])})
+    write_json(pipe.cand_llm, {"/page": []})
+    write_json(pipe.skipped, {"/page": []})
+    return pipe
+
+
+def test_empty_first_round_still_creates_and_renders_targeted_supplement(tmp_path):
+    pipe = proposal_pipeline(tmp_path, budget=1, skip_llm=False)
+    llm_calls = []
+    renders = []
+
+    def fake_llm(step, prompt, done, what):
+        assert (pipe.out / "4-propose/proposal-ledger.json").is_file()
+        llm_calls.append((step, prompt.read_text(encoding="utf-8")))
+        write_json(pipe.cand_supp, {"/page": [
+            dict(id="alternative", source="llm", target="u1", actions=[dict(click="#show")]),
+        ]})
+        assert done()
+
+    def fake_explore(step, name, candidates):
+        renders.append((name, load_json(candidates)))
+        assert name == "llm-supplement"
+        write_json(pipe.runs / name / "report.json", [dict(
+            route="/page", url="http://127.0.0.1:9/page", finalUrl="http://127.0.0.1:9/page",
+            stable=True,
+            states=[dict(id="shown", finalUrl="http://127.0.0.1:9/page", **{"from": ["llm:supp-alternative"]})],
+            candidates=[dict(id="llm:supp-alternative", source="llm", target="u1", outcome="new:shown",
+                             units=["u1"], targetVisible=["u1"], targetReached=True, actionErrors=[])],
+        )])
+        return pipe.runs / name
+
+    pipe.llm = fake_llm
+    pipe.explore = fake_explore
+    result = pipe.step_render_proposals()
+
+    assert result.startswith("1 proposals run, 1 reached their target")
+    assert llm_calls and llm_calls[0][0] == "propose-supplement"
+    assert '"target": "u1"' in llm_calls[0][1]
+    assert pipe.prompt_supp.is_file()
+    assert renders == [("llm-supplement", {"/page": [dict(
+        id="supp-alternative", source="llm", target="u1", actions=[dict(click="#show")])]})]
+    decision = load_json(pipe.out / "4-propose/supplement-decision.json")
+    assert decision["budget"] == 1 and decision["targets"] == {"/page": ["u1"]}
+    ledger = load_json(pipe.out / "4-propose/proposal-ledger.json")
+    assert ledger["targets"][0]["status"] == "content-hit"
+    assert ledger["metrics"]["propose_content_hits"] == 1
+
+
+@pytest.mark.parametrize("budget,skip_llm", [(2, True), (0, False)])
+def test_empty_first_round_returns_no_proposals_when_supplement_is_disabled(tmp_path, budget, skip_llm):
+    pipe = proposal_pipeline(tmp_path, budget=budget, skip_llm=skip_llm)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("supplement flow must stay disabled")
+
+    pipe.llm = unexpected
+    pipe.explore = unexpected
+    assert pipe.step_render_proposals() == "no proposals to render"
+    assert not pipe.prompt_supp.exists()
+    ledger = load_json(pipe.out / "4-propose/proposal-ledger.json")
+    assert ledger["metrics"]["propose_targets"] == 1
+    assert ledger["targets"][0]["status"] == "no-proposal"
 
 
 def test_display_contents_and_component_child_are_traceable_content_hits(tmp_path):
